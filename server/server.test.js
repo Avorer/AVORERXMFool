@@ -1,0 +1,124 @@
+const test = require("node:test");
+const assert = require("node:assert");
+const WebSocket = require("ws");
+const { openDb, hashPassword } = require("./db");
+const { createServer } = require("./server");
+
+const ORIGIN = "https://xm.example";
+
+async function setup(t) {
+  const db = openDb(":memory:");
+  for (const login of ["alice", "bob", "carol"]) {
+    db.prepare("INSERT INTO users (login, password, created_at) VALUES (?, ?, ?)").run(login, await hashPassword("password-" + login), Date.now());
+  }
+  const app = createServer({ db, allowedOrigins: [ORIGIN] });
+  await new Promise(done => app.server.listen(0, "127.0.0.1", done));
+  const url = "ws://127.0.0.1:" + app.server.address().port + "/ws";
+  t.after(() => app.close());
+  return { db, url };
+}
+
+function client(url, origin = ORIGIN, headers = {}) {
+  return new Promise((ok, fail) => {
+    const ws = new WebSocket(url, { origin, headers });
+    const wait = new Map(), events = [];
+    let rid = 0;
+    ws.on("message", raw => {
+      const data = JSON.parse(raw);
+      if (data.type === "reply") wait.get(data.rid)(data); else events.push(data);
+    });
+    ws.on("error", fail);
+    ws.on("open", () => ok({
+      events,
+      req: (type, data = {}) => new Promise(done => { wait.set(++rid, done); ws.send(JSON.stringify({ ...data, type, rid })); })
+    }));
+  });
+}
+
+async function signIn(url, login, password = "password-" + login) {
+  const c = await client(url);
+  const reply = await c.req("login", { login, password });
+  assert.ok(reply.ok, reply.error);
+  c.token = reply.token;
+  return c;
+}
+const pause = () => new Promise(done => setTimeout(done, 100));
+
+test("чужой Origin и localhost через туннель отклоняются", async t => {
+  const { url } = await setup(t);
+  await assert.rejects(client(url, "https://evil.example"), /403/);
+  await assert.rejects(client(url, "http://localhost:3000", { "cf-connecting-ip": "1.2.3.4" }), /403/);
+});
+
+test("без входа ничего нельзя, регистрации нет", async t => {
+  const { url } = await setup(t);
+  const c = await client(url);
+  for (const type of ["users", "send", "register", "constructor"]) assert.strictEqual((await c.req(type)).code, "auth");
+});
+
+test("подбор пароля ограничен даже параллельными соединениями", async t => {
+  const { url } = await setup(t);
+  const clients = await Promise.all(Array.from({ length: 12 }, () => client(url)));
+  const replies = await Promise.all(clients.map(c => c.req("login", { login: "alice", password: "wrong-password" })));
+  assert.strictEqual(replies.filter(r => r.error === "Неверный логин или пароль.").length, 5);
+});
+
+test("диалог, реальное время, история, чужие чаты закрыты", async t => {
+  const { url } = await setup(t);
+  const a = await signIn(url, "alice"), b = await signIn(url, "bob"), c = await signIn(url, "carol");
+  const dm = await a.req("openDm", { login: "BOB" });
+  const sent = await a.req("send", { chatId: dm.chat.id, text: "<b>привет</b>" });
+  assert.ok(sent.message.time);
+  await pause();
+  const got = b.events.find(e => e.type === "message");
+  assert.strictEqual(got.message.text, "<b>привет</b>");
+  assert.strictEqual(got.chat.name, "alice");
+  assert.strictEqual(c.events.length, 0);
+  assert.strictEqual((await b.req("openDm", { login: "alice" })).messages.length, 1);
+  for (const type of ["open", "history", "send"]) assert.strictEqual((await c.req(type, { chatId: dm.chat.id, text: "x" })).code, "no_chat");
+});
+
+test("история листается страницами по 50", async t => {
+  const { url, db } = await setup(t);
+  const a = await signIn(url, "alice");
+  const { chat } = await a.req("openDm", { login: "bob" });
+  for (let i = 1; i <= 120; i++) db.prepare("INSERT INTO messages (chat_id, sender_id, text, created_at) VALUES (?, 1, ?, ?)").run(chat.id, "m" + i, i);
+  let page = await a.req("open", { chatId: chat.id });
+  let total = page.messages.length;
+  while (page.more) { page = await a.req("history", { chatId: chat.id, before: page.messages[0].id }); total += page.messages.length; }
+  assert.strictEqual(total, 120);
+});
+
+test("группы: создание, приглашение, участники, выход", async t => {
+  const { url, db } = await setup(t);
+  const a = await signIn(url, "alice"), b = await signIn(url, "bob"), c = await signIn(url, "carol");
+  const { chat } = await a.req("createGroup", { name: "  Команда   РАСХОД " });
+  assert.strictEqual(chat.name, "Команда РАСХОД");
+  assert.ok(!(await b.req("createGroup", { name: "команда расход" })).ok);
+  assert.ok(!(await c.req("invite", { chatId: chat.id, login: "carol" })).ok);
+  assert.ok((await a.req("invite", { chatId: chat.id, login: "bob" })).ok);
+  assert.ok((await b.req("openGroup", { name: "КОМАНДА расход" })).ok);
+  assert.deepStrictEqual((await b.req("members", { chatId: chat.id })).members.map(m => m.login), ["alice", "bob"]);
+  await b.req("send", { chatId: chat.id, text: "всем привет" });
+  await pause();
+  assert.ok(a.events.some(e => e.type === "message" && e.message.from === "bob"));
+  await b.req("leave", { chatId: chat.id });
+  assert.strictEqual((await b.req("send", { chatId: chat.id, text: "ещё" })).code, "no_chat");
+  assert.ok((await a.req("leave", { chatId: chat.id })).deleted);
+  assert.strictEqual(db.prepare("SELECT COUNT(*) AS n FROM messages").get().n, 0);
+});
+
+test("смена логина и пароля, выход отзывает сеанс", async t => {
+  const { url } = await setup(t);
+  const a = await signIn(url, "alice"), other = await signIn(url, "alice");
+  assert.ok(!(await a.req("rename", { login: "bob", password: "password-alice" })).ok);
+  assert.ok(!(await a.req("rename", { login: "alisa", password: "nope" })).ok);
+  assert.ok((await a.req("rename", { login: "alisa", password: "password-alice" })).ok);
+  assert.ok((await a.req("passwd", { password: "password-alice", next: "brand-new-pass" })).ok);
+  assert.strictEqual((await other.req("whoami")).code, "auth");
+  const again = await client(url);
+  assert.ok((await again.req("resume", { token: a.token })).ok);
+  await again.req("logout");
+  assert.strictEqual((await a.req("whoami")).code, "auth");
+  await signIn(url, "alisa", "brand-new-pass");
+});

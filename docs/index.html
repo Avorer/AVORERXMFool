@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#0b0f0c">
+  <meta name="description" content="AVORERXM — мессенджер в терминале">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; connect-src 'self' wss: ws://localhost:* ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>AVORERXM — терминал</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div class="window" id="window">
+    <main class="screen" id="screen">
+      <h1 class="sr">AVORERXM — мессенджер в терминале</h1>
+      <div id="out" role="log" aria-live="polite"></div>
+      <form class="line" id="form" autocomplete="off">
+        <label for="cmd" id="prompt">гость@xm:~$</label><span class="typed" aria-hidden="true"><span id="before"></span><span class="cursor" id="at"> </span><span id="after"></span></span>
+        <input id="cmd" type="text" maxlength="2100" enterkeyhint="send" autocapitalize="none" autocorrect="off" spellcheck="false">
+      </form>
+    </main>
+  </div>
+
+  <noscript><p>Для терминала нужен JavaScript.</p></noscript>
+
+  <script src="js/config.js"></script>
+  <script src="js/music.js"></script>
+  <script src="js/keys.js"></script>
+  <script src="js/terminal.js"></script>
+</body>
+</html>

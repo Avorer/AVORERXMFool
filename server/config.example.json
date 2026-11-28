@@ -1,0 +1,7 @@
+{
+  "port": 3000,
+  "allowedOrigins": [
+    "https://avorer.github.io",
+    "https://xm.avorerx.ru"
+  ]
+}

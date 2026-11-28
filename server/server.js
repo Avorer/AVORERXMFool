@@ -1,0 +1,361 @@
+// Сервер AVORERXM: всё общение идёт по WebSocket (/ws).
+const http = require("node:http");
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const { WebSocketServer } = require("ws");
+const { openDb, hashPassword, checkPassword, cleanLogin, validPassword, LOGIN_RE, PASSWORD_MIN } = require("./db");
+
+const SESSION_MS = 30 * 24 * 3600 * 1000;
+const PAGE = 50;
+const TEXT_MAX = 2000;
+const FAIL_WINDOW = 5 * 60 * 1000;
+const WEB = path.join(__dirname, "..", "docs");
+const TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".wav": "audio/wav", ".txt": "text/plain; charset=utf-8" };
+
+class Fail extends Error { // ошибка, которую можно показать пользователю
+  constructor(message, code) { super(message); this.code = code || "error"; }
+}
+
+function loadConfig() {
+  const file = path.join(__dirname, "config.json");
+  const fallback = path.join(__dirname, "config.example.json");
+  return JSON.parse(fs.readFileSync(fs.existsSync(file) ? file : fallback, "utf8"));
+}
+
+function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
+  const sql = text => db.prepare(text);
+  const sha = value => crypto.createHash("sha256").update(value).digest("hex");
+  const dummyHash = hashPassword(crypto.randomBytes(16).toString("hex")); // чтобы по времени ответа нельзя было угадать логин
+  const fails = new Map();
+
+  /* ---------- защита от подбора пароля ---------- */
+  function recent(key) {
+    const list = (fails.get(key) || []).filter(t => Date.now() - t < FAIL_WINDOW);
+    if (list.length) fails.set(key, list); else fails.delete(key);
+    return list;
+  }
+  // попытку записываем до проверки пароля, иначе пачка параллельных запросов проскочит лимит
+  function attempt(ws, login) {
+    const keys = [["ip " + ws.ip, 20], ["pair " + ws.ip + " " + login, 5]];
+    if (keys.some(([key, max]) => recent(key).length >= max)) throw new Fail("Слишком много попыток. Подожди 5 минут.");
+    const stamp = Date.now();
+    keys.forEach(([key]) => fails.set(key, [...recent(key), stamp]));
+    return () => keys.forEach(([key]) => { // пароль верный: эту попытку не считаем
+      const list = recent(key), i = list.indexOf(stamp);
+      if (i >= 0) list.splice(i, 1);
+    });
+  }
+
+  /* ---------- HTTP: проверка живости и локальный просмотр сайта ---------- */
+  const server = http.createServer((req, res) => {
+    let name;
+    try { name = decodeURIComponent(new URL(req.url, "http://x").pathname); } catch (e) { res.writeHead(400).end(); return; }
+    if (name === "/health") { res.writeHead(200, { "Content-Type": "text/plain" }).end("ok"); return; }
+    const file = path.join(WEB, name === "/" ? "index.html" : name);
+    if (!file.startsWith(WEB + path.sep)) { res.writeHead(404).end(); return; }
+    fs.readFile(file, (error, data) => {
+      if (error) { res.writeHead(404).end("not found"); return; }
+      res.writeHead(200, { "Content-Type": TYPES[path.extname(file)] || "application/octet-stream", "X-Content-Type-Options": "nosniff" }).end(data);
+    });
+  });
+
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
+
+  const isLocal = value => /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(value);
+  server.on("upgrade", (req, socket, head) => {
+    const origin = req.headers.origin || "";
+    // localhost пускаем только при прямом подключении, не через туннель
+    const direct = !req.headers["cf-connecting-ip"];
+    const ok = req.url === "/ws" && (allowedOrigins.includes(origin) || (direct && isLocal(origin)));
+    if (!ok) { socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"); return; }
+    wss.handleUpgrade(req, socket, head, ws => {
+      // сервер слушает только 127.0.0.1, поэтому этот заголовок приходит от cloudflared
+      ws.ip = String(req.headers["cf-connecting-ip"] || req.socket.remoteAddress);
+      wss.emit("connection", ws);
+    });
+  });
+
+  const push = (ws, data) => { if (ws.readyState === 1) ws.send(JSON.stringify(data)); };
+
+  // действующий пользователь соединения (сеанс могли отозвать, в том числе через admin.js)
+  function sessionUser(ws) {
+    if (!ws.session) return null;
+    return sql(`SELECT u.id, u.login, u.password, u.created_at FROM sessions s JOIN users u ON u.id = s.user_id
+                WHERE s.token_hash = ? AND s.expires_at > ?`).get(ws.session, Date.now()) || null;
+  }
+
+  function sendToUsers(ids, data, except) {
+    const set = new Set(ids);
+    for (const ws of wss.clients) {
+      if (ws === except) continue;
+      const user = sessionUser(ws);
+      if (user && set.has(user.id)) push(ws, data);
+    }
+  }
+
+  const onlineIds = () => new Set([...wss.clients].map(ws => sessionUser(ws)?.id).filter(Boolean));
+  const memberIds = chatId => sql("SELECT user_id FROM members WHERE chat_id = ?").all(chatId).map(r => r.user_id);
+
+  function openSession(ws, userId) {
+    const token = crypto.randomBytes(32).toString("base64url");
+    sql("DELETE FROM sessions WHERE expires_at <= ?").run(Date.now());
+    sql("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)").run(sha(token), userId, Date.now() + SESSION_MS);
+    ws.session = sha(token);
+    return token;
+  }
+
+  /* ---------- чаты ---------- */
+  function findUser(login) {
+    const user = sql("SELECT id, login FROM users WHERE login = ?").get(cleanLogin(login));
+    if (!user) throw new Fail("Пользователь не найден: " + cleanLogin(login).slice(0, 24));
+    return user;
+  }
+
+  function myChat(me, chatId) {
+    const chat = sql(`SELECT c.id, c.type, c.name FROM chats c JOIN members m ON m.chat_id = c.id
+                      WHERE c.id = ? AND m.user_id = ?`).get(Number(chatId) || 0, me.id);
+    if (!chat) throw new Fail("Чат недоступен.", "no_chat");
+    return chat;
+  }
+
+  function myGroup(me, chatId) {
+    const chat = myChat(me, chatId);
+    if (chat.type !== "group") throw new Fail("Это не группа.");
+    return chat;
+  }
+
+  function describe(me, chat) {
+    if (chat.type === "group") return { id: chat.id, type: "group", name: chat.name };
+    const peer = sql("SELECT u.login FROM members m JOIN users u ON u.id = m.user_id WHERE m.chat_id = ? AND m.user_id != ?").get(chat.id, me.id);
+    return { id: chat.id, type: "dm", name: peer ? peer.login : "удалён" };
+  }
+
+  const MESSAGE = `SELECT m.id, m.chat_id AS chatId, m.text, m.created_at AS time, u.login AS "from"
+                   FROM messages m LEFT JOIN users u ON u.id = m.sender_id`;
+
+  function history(chatId, before) {
+    const rows = sql(MESSAGE + " WHERE m.chat_id = ? AND m.id < ? ORDER BY m.id DESC LIMIT ?")
+      .all(chatId, Number(before) || Number.MAX_SAFE_INTEGER, PAGE + 1);
+    return { more: rows.length > PAGE, messages: rows.slice(0, PAGE).reverse() };
+  }
+
+  /* ---------- запросы вошедшего пользователя ---------- */
+  const ACTIONS = {
+    logout(ws) {
+      sql("DELETE FROM sessions WHERE token_hash = ?").run(ws.session);
+      ws.session = null;
+      return {};
+    },
+
+    whoami(ws, me) {
+      return { login: me.login, createdAt: me.created_at,
+        groups: sql("SELECT COUNT(*) AS n FROM members m JOIN chats c ON c.id = m.chat_id WHERE m.user_id = ? AND c.type = 'group'").get(me.id).n };
+    },
+
+    users(ws, me, data) {
+      const query = cleanLogin(data.query).slice(0, 24);
+      const online = onlineIds();
+      const rows = sql("SELECT id, login FROM users WHERE id != ? AND instr(login, ?) > 0 ORDER BY login LIMIT 200").all(me.id, query);
+      return { users: rows.map(u => ({ login: u.login, online: online.has(u.id) })) };
+    },
+
+    openDm(ws, me, data) {
+      const peer = findUser(data.login);
+      if (peer.id === me.id) throw new Fail("Нельзя открыть диалог с самим собой.");
+      const key = Math.min(me.id, peer.id) + ":" + Math.max(me.id, peer.id);
+      let chat = sql("SELECT id, type, name FROM chats WHERE dm_key = ?").get(key);
+      if (!chat) {
+        const id = Number(sql("INSERT INTO chats (type, dm_key) VALUES ('dm', ?)").run(key).lastInsertRowid);
+        const add = sql("INSERT INTO members (chat_id, user_id) VALUES (?, ?)");
+        add.run(id, me.id);
+        add.run(id, peer.id);
+        chat = { id, type: "dm" };
+      }
+      return { chat: describe(me, chat), ...history(chat.id) };
+    },
+
+    groups(ws, me) {
+      return { groups: sql(`SELECT c.id, c.name, (SELECT COUNT(*) FROM members x WHERE x.chat_id = c.id) AS count
+        FROM chats c JOIN members m ON m.chat_id = c.id WHERE m.user_id = ? AND c.type = 'group' ORDER BY c.name_key`).all(me.id) };
+    },
+
+    createGroup(ws, me, data) {
+      const name = String(data.name ?? "").replace(/[\p{Cc}\p{Cf}]/gu, "").replace(/\s+/g, " ").trim();
+      if (name.length < 1 || name.length > 32) throw new Fail("Название группы: от 1 до 32 символов.");
+      const key = name.toLowerCase();
+      if (sql("SELECT 1 FROM chats WHERE name_key = ?").get(key)) throw new Fail("Такое название уже занято.");
+      const id = Number(sql("INSERT INTO chats (type, name, name_key) VALUES ('group', ?, ?)").run(name, key).lastInsertRowid);
+      sql("INSERT INTO members (chat_id, user_id) VALUES (?, ?)").run(id, me.id);
+      return { chat: { id, type: "group", name }, messages: [], more: false };
+    },
+
+    openGroup(ws, me, data) {
+      const key = String(data.name ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+      const chat = sql(`SELECT c.id, c.type, c.name FROM chats c JOIN members m ON m.chat_id = c.id
+                        WHERE c.name_key = ? AND m.user_id = ?`).get(key, me.id);
+      if (!chat) throw new Fail("У тебя нет такой группы.");
+      return { chat: describe(me, chat), ...history(chat.id) };
+    },
+
+    open(ws, me, data) { // повторное открытие после обрыва связи
+      const chat = myChat(me, data.chatId);
+      return { chat: describe(me, chat), ...history(chat.id) };
+    },
+
+    history(ws, me, data) {
+      return history(myChat(me, data.chatId).id, data.before);
+    },
+
+    invite(ws, me, data) {
+      const chat = myGroup(me, data.chatId);
+      const user = findUser(data.login);
+      if (memberIds(chat.id).includes(user.id)) throw new Fail(user.login + " уже в группе.");
+      sql("INSERT INTO members (chat_id, user_id) VALUES (?, ?)").run(chat.id, user.id);
+      sendToUsers([user.id], { type: "invited", chat: describe(me, chat), by: me.login });
+      sendToUsers(memberIds(chat.id).filter(id => id !== user.id), { type: "group_event", chatId: chat.id, chat: chat.name, text: me.login + " пригласил " + user.login }, ws);
+      return { login: user.login };
+    },
+
+    members(ws, me, data) {
+      const chat = myGroup(me, data.chatId);
+      const online = onlineIds();
+      const rows = sql("SELECT u.id, u.login FROM members m JOIN users u ON u.id = m.user_id WHERE m.chat_id = ? ORDER BY u.login").all(chat.id);
+      return { name: chat.name, members: rows.map(u => ({ login: u.login, online: online.has(u.id) })) };
+    },
+
+    leave(ws, me, data) {
+      const chat = myGroup(me, data.chatId);
+      sql("DELETE FROM members WHERE chat_id = ? AND user_id = ?").run(chat.id, me.id);
+      const rest = memberIds(chat.id);
+      if (!rest.length) sql("DELETE FROM chats WHERE id = ?").run(chat.id);
+      sendToUsers(rest, { type: "group_event", chatId: chat.id, chat: chat.name, text: me.login + " покинул группу" });
+      sendToUsers([me.id], { type: "left", chatId: chat.id, chat: chat.name }, ws); // другие вкладки
+      return { name: chat.name, deleted: !rest.length };
+    },
+
+    send(ws, me, data) {
+      const chat = myChat(me, data.chatId);
+      const text = typeof data.text === "string" ? data.text.trim() : "";
+      if (!text) throw new Fail("Пустое сообщение.");
+      if (text.length > TEXT_MAX) throw new Fail("Сообщение длиннее " + TEXT_MAX + " символов.");
+      ws.sent = (ws.sent || []).filter(t => Date.now() - t < 5000);
+      if (ws.sent.length >= 10) throw new Fail("Слишком часто. Подожди пару секунд.");
+      ws.sent.push(Date.now());
+      const id = sql("INSERT INTO messages (chat_id, sender_id, text, created_at) VALUES (?, ?, ?, ?)").run(chat.id, me.id, text, Date.now()).lastInsertRowid;
+      const message = sql(MESSAGE + " WHERE m.id = ?").get(id);
+      for (const userId of memberIds(chat.id)) {
+        // для диалога у каждой стороны своё название — имя собеседника
+        sendToUsers([userId], { type: "message", message, chat: describe({ id: userId }, chat) }, ws);
+      }
+      return { message };
+    },
+
+    async rename(ws, me, data) {
+      const login = cleanLogin(data.login);
+      if (!LOGIN_RE.test(login)) throw new Fail("Логин: 3–24 символа, латиница, цифры, точка, _ или -.");
+      await confirmPassword(ws, me, data.password);
+      if (sql("SELECT 1 FROM users WHERE login = ?").get(login)) throw new Fail("Этот логин занят.");
+      sql("UPDATE users SET login = ? WHERE id = ?").run(login, me.id);
+      for (const client of wss.clients) {
+        if (client !== ws && sessionUser(client)) push(client, { type: "renamed", from: me.login, to: login });
+      }
+      return { login };
+    },
+
+    async passwd(ws, me, data) {
+      if (!validPassword(data.next)) throw new Fail("Новый пароль: от " + PASSWORD_MIN + " до 128 символов.");
+      await confirmPassword(ws, me, data.password);
+      const hash = await hashPassword(data.next);
+      if (!sessionUser(ws)) throw new Fail("Сеанс завершён.", "auth");
+      sql("UPDATE users SET password = ? WHERE id = ?").run(hash, me.id);
+      sql("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?").run(me.id, ws.session);
+      for (const client of wss.clients) {
+        if (client !== ws && client.session && !sessionUser(client)) { client.session = null; push(client, { type: "kicked" }); }
+      }
+      return {};
+    }
+  };
+
+  async function confirmPassword(ws, me, password) {
+    const forgive = attempt(ws, me.login);
+    if (typeof password !== "string" || password.length > 128 || !await checkPassword(password, me.password)) throw new Fail("Неверный текущий пароль.");
+    forgive();
+    if (!sessionUser(ws)) throw new Fail("Сеанс завершён.", "auth"); // пока считали, сеанс могли отозвать
+  }
+
+  async function handle(ws, data) {
+    if (data.type === "login") {
+      const login = cleanLogin(data.login), password = typeof data.password === "string" ? data.password : "";
+      if (login.length > 24 || password.length > 128) throw new Fail("Неверный логин или пароль.");
+      const forgive = attempt(ws, login);
+      const user = sql("SELECT id, login, password FROM users WHERE login = ?").get(login);
+      const ok = await checkPassword(password, user ? user.password : await dummyHash);
+      if (!user || !ok) throw new Fail("Неверный логин или пароль.");
+      // пока проверяли пароль, его могли сменить или удалить пользователя
+      if (!sql("SELECT 1 FROM users WHERE id = ? AND password = ?").get(user.id, user.password)) throw new Fail("Неверный логин или пароль.");
+      forgive();
+      return { login: user.login, token: openSession(ws, user.id) };
+    }
+    if (data.type === "resume") {
+      ws.session = sha(String(data.token));
+      const user = sessionUser(ws);
+      if (!user) { ws.session = null; throw new Fail("Сеанс истёк, войди заново.", "auth"); }
+      return { login: user.login };
+    }
+    const me = sessionUser(ws);
+    if (!me) throw new Fail("Нужно войти.", "auth");
+    if (!Object.hasOwn(ACTIONS, data.type)) throw new Fail("Неизвестный запрос.");
+    return ACTIONS[data.type](ws, me, data);
+  }
+
+  wss.on("connection", ws => {
+    ws.alive = true;
+    let queue = Promise.resolve(), waiting = 0;
+    ws.on("pong", () => { ws.alive = true; });
+    ws.on("error", () => {});
+    ws.on("message", raw => {
+      let data;
+      try { data = JSON.parse(raw); } catch (e) { return ws.close(1008); }
+      if (!data || typeof data !== "object" || ++waiting > 20) return ws.close(1008);
+      queue = queue.then(async () => { // запросы одного соединения выполняются по очереди
+        try {
+          const result = await handle(ws, data);
+          push(ws, { ...result, type: "reply", rid: data.rid, ok: true });
+        } catch (error) {
+          if (!(error instanceof Fail)) console.error(error);
+          push(ws, { type: "reply", rid: data.rid, ok: false, code: error instanceof Fail ? error.code : "error",
+            error: error instanceof Fail ? error.message : "Ошибка на сервере." });
+        } finally { waiting--; }
+      });
+    });
+  });
+
+  // пинг держит соединение живым через Cloudflare и убирает «мёртвые»
+  const heartbeat = setInterval(() => {
+    for (const ws of wss.clients) {
+      if (!ws.alive) { ws.terminate(); continue; }
+      if (ws.session && !sessionUser(ws)) { ws.session = null; push(ws, { type: "kicked" }); }
+      ws.alive = false;
+      ws.ping();
+    }
+  }, 30000);
+
+  function close() {
+    clearInterval(heartbeat);
+    for (const ws of wss.clients) ws.terminate();
+    return new Promise(done => server.close(done));
+  }
+
+  return { server, close };
+}
+
+module.exports = { createServer };
+
+if (require.main === module) {
+  const config = loadConfig();
+  const port = Number(config.port) || 3000;
+  createServer({ allowedOrigins: config.allowedOrigins }).server.listen(port, "127.0.0.1", () => {
+    console.log("AVORERXM работает: http://localhost:" + port);
+  });
+}

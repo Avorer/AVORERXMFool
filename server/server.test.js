@@ -111,6 +111,24 @@ test("диалог, реальное время, история, чужие ча
   for (const type of ["open", "history", "send"]) assert.strictEqual((await c.req(type, { chatId: dm.chat.id, text: "x" })).code, "no_chat");
 });
 
+test("список личных диалогов содержит только доступные пользователю чаты", async t => {
+  const { url } = await setup(t);
+  const a = await signIn(url, "alice"), b = await signIn(url, "bob"), c = await signIn(url, "carol");
+
+  assert.deepStrictEqual((await a.req("dialogs")).dialogs, []);
+  assert.deepStrictEqual((await b.req("dialogs")).dialogs, []);
+
+  const dm = await a.req("openDm", { login: "bob" });
+  const aDialogs = (await a.req("dialogs")).dialogs;
+  const bDialogs = (await b.req("dialogs")).dialogs;
+  const cDialogs = (await c.req("dialogs")).dialogs;
+
+  assert.deepStrictEqual(aDialogs.map(d => d.name), ["bob"]);
+  assert.deepStrictEqual(bDialogs.map(d => d.name), ["alice"]);
+  assert.deepStrictEqual(cDialogs, []);
+  assert.strictEqual(aDialogs[0].id, dm.chat.id);
+});
+
 test("история листается страницами по 50", async t => {
   const { url, db } = await setup(t);
   const a = await signIn(url, "alice");

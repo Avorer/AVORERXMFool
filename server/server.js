@@ -161,6 +161,11 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
       return { users: rows.map(u => ({ login: u.login, online: online.has(u.id) })) };
     },
 
+    dialogs(ws, me) {
+      const rows = sql("SELECT c.id FROM chats c JOIN members m ON m.chat_id = c.id WHERE m.user_id = ? AND c.type = 'dm' ORDER BY c.id DESC").all(me.id);
+      return { dialogs: rows.map(chat => describe(me, { id: chat.id, type: "dm" })) };
+    },
+
     openDm(ws, me, data) {
       const peer = findUser(data.login);
       if (peer.id === me.id) throw new Fail("Нельзя открыть диалог с самим собой.");

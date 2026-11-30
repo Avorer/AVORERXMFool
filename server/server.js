@@ -72,6 +72,7 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
     wss.handleUpgrade(req, socket, head, ws => {
       // сервер слушает только 127.0.0.1, поэтому этот заголовок приходит от cloudflared
       ws.ip = String(req.headers["cf-connecting-ip"] || req.socket.remoteAddress);
+      ws.origin = origin;
       wss.emit("connection", ws);
     });
   });
@@ -285,6 +286,40 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
   }
 
   async function handle(ws, data) {
+    if (data.type === "register" && ws.origin === "https://xml.mazafakers.ru") {
+      const login = cleanLogin(data.login);
+      const password = typeof data.password === "string" ? data.password : "";
+
+      if (!LOGIN_RE.test(login)) {
+        throw new Fail("Логин: 3–24 символа, латиница, цифры, точка, _ или -.");
+      }
+      if (!validPassword(password)) {
+        throw new Fail("Пароль должен содержать от " + PASSWORD_MIN + " до 128 символов.");
+      }
+
+      // Учитываем регистрацию в общем лимите запросов с одного IP.
+      // Успешную регистрацию из лимита не исключаем.
+      attempt(ws, login);
+
+      if (sql("SELECT 1 FROM users WHERE login = ?").get(login)) {
+        throw new Fail("Этот логин уже занят.");
+      }
+
+      const hash = await hashPassword(password);
+      let result;
+      try {
+        result = sql("INSERT INTO users (login, password, created_at) VALUES (?, ?, ?)")
+          .run(login, hash, Date.now());
+      } catch (error) {
+        if (String(error.message).indexOf("UNIQUE constraint failed") >= 0) {
+          throw new Fail("Этот логин уже занят.");
+        }
+        throw error;
+      }
+
+      return { login, token: openSession(ws, Number(result.lastInsertRowid)) };
+    }
+
     if (data.type === "login") {
       const login = cleanLogin(data.login), password = typeof data.password === "string" ? data.password : "";
       if (login.length > 24 || password.length > 128) throw new Fail("Неверный логин или пароль.");

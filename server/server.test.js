@@ -11,7 +11,7 @@ async function setup(t) {
   for (const login of ["alice", "bob", "carol"]) {
     db.prepare("INSERT INTO users (login, password, created_at) VALUES (?, ?, ?)").run(login, await hashPassword("password-" + login), Date.now());
   }
-  const app = createServer({ db, allowedOrigins: [ORIGIN] });
+  const app = createServer({ db, allowedOrigins: [ORIGIN, "https://xml.mazafakers.ru"] });
   await new Promise(done => app.server.listen(0, "127.0.0.1", done));
   const url = "ws://127.0.0.1:" + app.server.address().port + "/ws";
   t.after(() => app.close());
@@ -54,6 +54,39 @@ test("без входа ничего нельзя, регистрации нет
   const { url } = await setup(t);
   const c = await client(url);
   for (const type of ["users", "send", "register", "constructor"]) assert.strictEqual((await c.req(type)).code, "auth");
+});
+
+test("регистрация через AVORERXML создаёт аккаунт и авторизует его", async t => {
+  const { url, db } = await setup(t);
+  const c = await client(url, "https://xml.mazafakers.ru");
+
+  const registered = await c.req("register", {
+    login: "newuser",
+    password: "newuser-password"
+  });
+
+  assert.ok(registered.ok, registered.error);
+  assert.ok(registered.token);
+  assert.strictEqual(registered.login, "newuser");
+  assert.strictEqual(db.prepare("SELECT COUNT(*) AS n FROM users WHERE login = ?").get("newuser").n, 1);
+
+  const resumed = await c.req("resume", { token: registered.token });
+  assert.ok(resumed.ok, resumed.error);
+  assert.strictEqual(resumed.login, "newuser");
+
+  const duplicate = await c.req("register", {
+    login: "newuser",
+    password: "another-password"
+  });
+  assert.ok(!duplicate.ok, "Повторная регистрация занятого логина должна отклоняться.");
+
+  const oldSite = await client(url, ORIGIN);
+  const forbidden = await oldSite.req("register", {
+    login: "oldsiteuser",
+    password: "oldsite-password"
+  });
+  assert.strictEqual(forbidden.code, "auth");
+  assert.strictEqual(db.prepare("SELECT COUNT(*) AS n FROM users WHERE login = ?").get("oldsiteuser").n, 0);
 });
 
 test("подбор пароля ограничен даже параллельными соединениями", async t => {

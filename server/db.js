@@ -63,6 +63,18 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
       created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS messages_chat ON messages (chat_id, id);
+
+    CREATE TABLE IF NOT EXISTS chat_reads (
+      chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      last_read_message_id INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (chat_id, user_id)
+    );
+
+    INSERT OR IGNORE INTO chat_reads (chat_id, user_id, last_read_message_id)
+    SELECT m.chat_id, m.user_id,
+      COALESCE((SELECT MAX(msg.id) FROM messages msg WHERE msg.chat_id = m.chat_id), 0)
+    FROM members m;
   `);
   return db;
 }

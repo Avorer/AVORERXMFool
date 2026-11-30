@@ -129,6 +129,69 @@ test("список личных диалогов содержит только �
   assert.strictEqual(aDialogs[0].id, dm.chat.id);
 });
 
+test("непрочитанные сообщения считаются отдельно и сбрасываются при открытии", async t => {
+  const { url } = await setup(t);
+  const a = await signIn(url, "alice");
+  const b = await signIn(url, "bob");
+
+  const dm = await a.req("openDm", { login: "bob" });
+  await a.req("send", { chatId: dm.chat.id, text: "личное сообщение" });
+  await pause();
+
+  let bDialogs = (await b.req("dialogs")).dialogs;
+  assert.strictEqual(bDialogs[0].unread, 1);
+  assert.strictEqual((await a.req("dialogs")).dialogs[0].unread, 0);
+
+  const openedDm = await b.req("openDm", { login: "alice" });
+  assert.strictEqual(openedDm.messages.length, 1);
+  assert.strictEqual((await b.req("dialogs")).dialogs[0].unread, 0);
+
+  const group = await a.req("createGroup", { name: "Тест непрочитанных" });
+  await a.req("invite", { chatId: group.chat.id, login: "bob" });
+  await a.req("send", { chatId: group.chat.id, text: "сообщение в группе" });
+  await pause();
+
+  let bGroups = (await b.req("groups")).groups;
+  assert.strictEqual(bGroups[0].unread, 1);
+
+  await b.req("openGroup", { name: group.chat.name });
+  bGroups = (await b.req("groups")).groups;
+  assert.strictEqual(bGroups[0].unread, 0);
+});
+
+test("удаление личного диалога удаляет переписку у обоих", async t => {
+  const { url, db } = await setup(t);
+  const a = await signIn(url, "alice");
+  const b = await signIn(url, "bob");
+
+  const dm = await a.req("openDm", { login: "bob" });
+  await a.req("send", { chatId: dm.chat.id, text: "сообщение для удаления" });
+  await pause();
+
+  const deleted = await a.req("deleteDm", { chatId: dm.chat.id });
+  assert.ok(deleted.ok, deleted.error);
+  assert.strictEqual(deleted.deleted, true);
+  await pause();
+  assert.ok(b.events.some(e => e.type === "chat_deleted" && e.chatId === dm.chat.id));
+
+  assert.strictEqual(db.prepare("SELECT COUNT(*) AS n FROM chats WHERE id = ?").get(dm.chat.id).n, 0);
+  assert.strictEqual(db.prepare("SELECT COUNT(*) AS n FROM messages WHERE chat_id = ?").get(dm.chat.id).n, 0);
+  assert.strictEqual(db.prepare("SELECT COUNT(*) AS n FROM members WHERE chat_id = ?").get(dm.chat.id).n, 0);
+  assert.strictEqual(db.prepare("SELECT COUNT(*) AS n FROM chat_reads WHERE chat_id = ?").get(dm.chat.id).n, 0);
+
+  assert.deepStrictEqual((await a.req("dialogs")).dialogs, []);
+  assert.deepStrictEqual((await b.req("dialogs")).dialogs, []);
+
+  const recreated = await b.req("openDm", { login: "alice" });
+  assert.notStrictEqual(recreated.chat.id, dm.chat.id);
+  assert.deepStrictEqual(recreated.messages, []);
+
+  const group = await a.req("createGroup", { name: "Не удалять" });
+  const denied = await a.req("deleteDm", { chatId: group.chat.id });
+  assert.strictEqual(denied.ok, false);
+  assert.strictEqual(db.prepare("SELECT COUNT(*) AS n FROM chats WHERE id = ?").get(group.chat.id).n, 1);
+});
+
 test("история листается страницами по 50", async t => {
   const { url, db } = await setup(t);
   const a = await signIn(url, "alice");

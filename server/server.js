@@ -141,6 +141,14 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
     return { more: rows.length > PAGE, messages: rows.slice(0, PAGE).reverse() };
   }
 
+  function markRead(chatId, userId) {
+    const last = sql("SELECT COALESCE(MAX(id), 0) AS id FROM messages WHERE chat_id = ?").get(chatId).id;
+    sql(`INSERT INTO chat_reads (chat_id, user_id, last_read_message_id) VALUES (?, ?, ?)
+         ON CONFLICT(chat_id, user_id) DO UPDATE SET
+         last_read_message_id = MAX(chat_reads.last_read_message_id, excluded.last_read_message_id)`)
+      .run(chatId, userId, last);
+  }
+
   /* ---------- запросы вошедшего пользователя ---------- */
   const ACTIONS = {
     logout(ws) {
@@ -162,8 +170,18 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
     },
 
     dialogs(ws, me) {
-      const rows = sql("SELECT c.id FROM chats c JOIN members m ON m.chat_id = c.id WHERE m.user_id = ? AND c.type = 'dm' ORDER BY c.id DESC").all(me.id);
-      return { dialogs: rows.map(chat => describe(me, { id: chat.id, type: "dm" })) };
+      const rows = sql(`SELECT c.id,
+        (SELECT COUNT(*) FROM messages msg WHERE msg.chat_id = c.id AND msg.sender_id != ?
+          AND msg.id > COALESCE((SELECT last_read_message_id FROM chat_reads
+            WHERE chat_id = c.id AND user_id = ?), 0)) AS unread,
+        COALESCE((SELECT MAX(created_at) FROM messages WHERE chat_id = c.id), 0) AS lastMessageAt,
+        COALESCE((SELECT text FROM messages WHERE chat_id = c.id ORDER BY id DESC LIMIT 1), '') AS lastMessage
+        FROM chats c JOIN members m ON m.chat_id = c.id
+        WHERE m.user_id = ? AND c.type = 'dm'`).all(me.id, me.id, me.id);
+      return { dialogs: rows.map(row => ({
+        ...describe(me, { id: row.id, type: "dm" }),
+        unread: row.unread, lastMessageAt: row.lastMessageAt, lastMessage: row.lastMessage
+      })) };
     },
 
     openDm(ws, me, data) {
@@ -176,14 +194,24 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
         const add = sql("INSERT INTO members (chat_id, user_id) VALUES (?, ?)");
         add.run(id, me.id);
         add.run(id, peer.id);
+        sql("INSERT INTO chat_reads (chat_id, user_id, last_read_message_id) VALUES (?, ?, 0)").run(id, me.id);
+        sql("INSERT INTO chat_reads (chat_id, user_id, last_read_message_id) VALUES (?, ?, 0)").run(id, peer.id);
         chat = { id, type: "dm" };
       }
+      markRead(chat.id, me.id);
       return { chat: describe(me, chat), ...history(chat.id) };
     },
 
     groups(ws, me) {
-      return { groups: sql(`SELECT c.id, c.name, (SELECT COUNT(*) FROM members x WHERE x.chat_id = c.id) AS count
-        FROM chats c JOIN members m ON m.chat_id = c.id WHERE m.user_id = ? AND c.type = 'group' ORDER BY c.name_key`).all(me.id) };
+      return { groups: sql(`SELECT c.id, c.name,
+        (SELECT COUNT(*) FROM members x WHERE x.chat_id = c.id) AS count,
+        (SELECT COUNT(*) FROM messages msg WHERE msg.chat_id = c.id AND msg.sender_id != ?
+          AND msg.id > COALESCE((SELECT last_read_message_id FROM chat_reads
+            WHERE chat_id = c.id AND user_id = ?), 0)) AS unread,
+        COALESCE((SELECT MAX(created_at) FROM messages WHERE chat_id = c.id), 0) AS lastMessageAt,
+        COALESCE((SELECT text FROM messages WHERE chat_id = c.id ORDER BY id DESC LIMIT 1), '') AS lastMessage
+        FROM chats c JOIN members m ON m.chat_id = c.id
+        WHERE m.user_id = ? AND c.type = 'group' ORDER BY c.name_key`).all(me.id, me.id, me.id) };
     },
 
     createGroup(ws, me, data) {
@@ -193,6 +221,7 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
       if (sql("SELECT 1 FROM chats WHERE name_key = ?").get(key)) throw new Fail("Такое название уже занято.");
       const id = Number(sql("INSERT INTO chats (type, name, name_key) VALUES ('group', ?, ?)").run(name, key).lastInsertRowid);
       sql("INSERT INTO members (chat_id, user_id) VALUES (?, ?)").run(id, me.id);
+      sql("INSERT INTO chat_reads (chat_id, user_id, last_read_message_id) VALUES (?, ?, 0)").run(id, me.id);
       return { chat: { id, type: "group", name }, messages: [], more: false };
     },
 
@@ -201,11 +230,13 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
       const chat = sql(`SELECT c.id, c.type, c.name FROM chats c JOIN members m ON m.chat_id = c.id
                         WHERE c.name_key = ? AND m.user_id = ?`).get(key, me.id);
       if (!chat) throw new Fail("У тебя нет такой группы.");
+      markRead(chat.id, me.id);
       return { chat: describe(me, chat), ...history(chat.id) };
     },
 
     open(ws, me, data) { // повторное открытие после обрыва связи
       const chat = myChat(me, data.chatId);
+      markRead(chat.id, me.id);
       return { chat: describe(me, chat), ...history(chat.id) };
     },
 
@@ -218,6 +249,9 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
       const user = findUser(data.login);
       if (memberIds(chat.id).includes(user.id)) throw new Fail(user.login + " уже в группе.");
       sql("INSERT INTO members (chat_id, user_id) VALUES (?, ?)").run(chat.id, user.id);
+      const last = sql("SELECT COALESCE(MAX(id), 0) AS id FROM messages WHERE chat_id = ?").get(chat.id).id;
+      sql("INSERT INTO chat_reads (chat_id, user_id, last_read_message_id) VALUES (?, ?, ?)")
+        .run(chat.id, user.id, last);
       sendToUsers([user.id], { type: "invited", chat: describe(me, chat), by: me.login });
       sendToUsers(memberIds(chat.id).filter(id => id !== user.id), { type: "group_event", chatId: chat.id, chat: chat.name, text: me.login + " пригласил " + user.login }, ws);
       return { login: user.login };
@@ -238,6 +272,19 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
       sendToUsers(rest, { type: "group_event", chatId: chat.id, chat: chat.name, text: me.login + " покинул группу" });
       sendToUsers([me.id], { type: "left", chatId: chat.id, chat: chat.name }, ws); // другие вкладки
       return { name: chat.name, deleted: !rest.length };
+    },
+
+    deleteDm(ws, me, data) {
+      const chat = myChat(me, data.chatId);
+      if (chat.type !== "dm") throw new Fail("Удалять этим способом можно только личные диалоги.");
+
+      const participants = memberIds(chat.id);
+      if (participants.length !== 2) throw new Fail("Некорректный состав личного диалога.");
+
+      sql("DELETE FROM chats WHERE id = ?").run(chat.id);
+      sendToUsers(participants, { type: "chat_deleted", chatId: chat.id });
+
+      return { deleted: true, chatId: chat.id };
     },
 
     send(ws, me, data) {

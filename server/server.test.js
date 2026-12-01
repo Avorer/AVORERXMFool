@@ -30,7 +30,12 @@ function client(url, origin = ORIGIN, headers = {}) {
     ws.on("error", fail);
     ws.on("open", () => ok({
       events,
-      req: (type, data = {}) => new Promise(done => { wait.set(++rid, done); ws.send(JSON.stringify({ ...data, type, rid })); })
+      req: (type, data = {}) => new Promise(done => { wait.set(++rid, done); ws.send(JSON.stringify({ ...data, type, rid })); }),
+      close: () => new Promise(done => {
+        if (ws.readyState === WebSocket.CLOSED) return done();
+        ws.once("close", done);
+        ws.close();
+      })
     }));
   });
 }
@@ -106,7 +111,7 @@ test("диалог, реальное время, история, чужие ча
   const got = b.events.find(e => e.type === "message");
   assert.strictEqual(got.message.text, "<b>привет</b>");
   assert.strictEqual(got.chat.name, "alice");
-  assert.strictEqual(c.events.length, 0);
+  assert.strictEqual(c.events.filter(e => e.type === "message").length, 0);
   assert.strictEqual((await b.req("openDm", { login: "alice" })).messages.length, 1);
   for (const type of ["open", "history", "send"]) assert.strictEqual((await c.req(type, { chatId: dm.chat.id, text: "x" })).code, "no_chat");
 });
@@ -157,6 +162,91 @@ test("непрочитанные сообщения считаются отде�
   await b.req("openGroup", { name: group.chat.name });
   bGroups = (await b.req("groups")).groups;
   assert.strictEqual(bGroups[0].unread, 0);
+});
+
+test("квитанции прочтения: личные сообщения, группы и события", async t => {
+  const { url } = await setup(t);
+  const a = await signIn(url, "alice");
+  const b = await signIn(url, "bob");
+  const c = await signIn(url, "carol");
+
+  const dm = await a.req("openDm", { login: "bob" });
+  const dmSent = await a.req("send", { chatId: dm.chat.id, text: "личное сообщение" });
+
+  assert.deepStrictEqual(dmSent.message.readBy, { count: 0, total: 1, readers: [] });
+
+  assert.strictEqual(
+    (await b.req("read", { chatId: dm.chat.id })).ok,
+    false,
+    "нельзя отмечать прочтение без messageId"
+  );
+  assert.strictEqual(
+    (await b.req("read", { chatId: dm.chat.id, messageId: String(dmSent.message.id) })).ok,
+    false,
+    "messageId должен быть числом"
+  );
+
+  await b.req("read", { chatId: dm.chat.id, messageId: dmSent.message.id });
+  await pause();
+
+  assert.ok(a.events.some(e => e.type === "read" && e.chatId === dm.chat.id &&
+    e.login === "bob" && e.lastReadMessageId === dmSent.message.id));
+
+  const dmHistory = await a.req("history", { chatId: dm.chat.id });
+  assert.deepStrictEqual(dmHistory.messages[0].readBy, {
+    count: 1, total: 1, readers: ["bob"]
+  });
+
+  const eventCount = a.events.filter(e => e.type === "read" && e.chatId === dm.chat.id).length;
+  await b.req("read", { chatId: dm.chat.id, messageId: dmSent.message.id });
+  await pause();
+  assert.strictEqual(
+    a.events.filter(e => e.type === "read" && e.chatId === dm.chat.id).length,
+    eventCount
+  );
+
+  const dmSent2 = await a.req("send", { chatId: dm.chat.id, text: "второе личное сообщение" });
+  await b.req("read", { chatId: dm.chat.id, messageId: dmSent2.message.id });
+  await pause();
+
+  const backwardRead = await b.req("read", {
+    chatId: dm.chat.id, messageId: dmSent.message.id
+  });
+  assert.strictEqual(backwardRead.lastReadMessageId, dmSent2.message.id,
+    "отметка прочтения не должна перемещаться назад");
+
+  const dmHistoryAfterBackward = await a.req("history", { chatId: dm.chat.id });
+  assert.deepStrictEqual(dmHistoryAfterBackward.messages[1].readBy, {
+    count: 1, total: 1, readers: ["bob"]
+  });
+
+  const group = await a.req("createGroup", { name: "Квитанции прочтения" });
+  await a.req("invite", { chatId: group.chat.id, login: "bob" });
+  await a.req("invite", { chatId: group.chat.id, login: "carol" });
+
+  const groupSent = await a.req("send", {
+    chatId: group.chat.id, text: "сообщение для группы"
+  });
+  assert.deepStrictEqual(groupSent.message.readBy, { count: 0, total: 2, readers: [] });
+
+  assert.strictEqual(
+    (await b.req("read", { chatId: dm.chat.id, messageId: groupSent.message.id })).ok,
+    false,
+    "нельзя отмечать прочитанным сообщение из другого чата"
+  );
+
+  await b.req("read", { chatId: group.chat.id, messageId: groupSent.message.id });
+  await pause();
+  assert.ok(a.events.some(e => e.type === "read" && e.chatId === group.chat.id && e.login === "bob"));
+
+  await c.req("read", { chatId: group.chat.id, messageId: groupSent.message.id });
+  await pause();
+  assert.ok(a.events.some(e => e.type === "read" && e.chatId === group.chat.id && e.login === "carol"));
+
+  const groupHistory = await a.req("history", { chatId: group.chat.id });
+  assert.deepStrictEqual(groupHistory.messages[0].readBy, {
+    count: 2, total: 2, readers: ["bob", "carol"]
+  });
 });
 
 test("удаление личного диалога удаляет переписку у обоих", async t => {
@@ -224,10 +314,14 @@ test("группы: создание, приглашение, участники
 
 test("смена логина и пароля, выход отзывает сеанс", async t => {
   const { url } = await setup(t);
+  const observer = await signIn(url, "carol");
   const a = await signIn(url, "alice"), other = await signIn(url, "alice");
   assert.ok(!(await a.req("rename", { login: "bob", password: "password-alice" })).ok);
   assert.ok(!(await a.req("rename", { login: "alisa", password: "nope" })).ok);
   assert.ok((await a.req("rename", { login: "alisa", password: "password-alice" })).ok);
+  assert.ok(observer.events.some(e =>
+    e.type === "presence" && e.login === "alisa" && e.online === true
+  ), "после смены логина остальные пользователи должны получить обновлённое presence");
   assert.ok((await a.req("passwd", { password: "password-alice", next: "brand-new-pass" })).ok);
   assert.strictEqual((await other.req("whoami")).code, "auth");
   const again = await client(url);
@@ -333,4 +427,71 @@ test("ссылки-приглашения: лимит, отзыв, срок де
   assert.ok(list.invites.some(i => i.revoked));
   assert.ok(list.invites.some(i => i.expired));
   assert.ok(list.invites.some(i => i.exhausted));
+});
+
+test("resume на одном соединении корректно переключает присутствие пользователей", async t => {
+  const { url } = await setup(t);
+  const observer = await signIn(url, "carol");
+  const alice = await signIn(url, "alice");
+  const bob = await signIn(url, "bob");
+  await bob.close();
+
+  const resumed = await alice.req("resume", { token: bob.token });
+  assert.ok(resumed.ok, resumed.error);
+  assert.strictEqual(resumed.login, "bob");
+
+  await pause();
+
+  assert.ok(observer.events.some(e =>
+    e.type === "presence" && e.login === "alice" && e.online === false
+  ), "при переключении Alice должна стать offline");
+  assert.ok(observer.events.some(e =>
+    e.type === "presence" && e.login === "bob" && e.online === true
+  ), "при переключении Bob должен стать online");
+
+  await alice.close();
+  await pause();
+
+  assert.ok(observer.events.some(e =>
+    e.type === "presence" && e.login === "bob" && e.online === false
+  ), "после закрытия соединения Bob должен стать offline");
+
+  await bob.close();
+  await observer.close();
+});
+
+test("присутствие: несколько устройств, lastSeen и события online/offline", async t => {
+  const { url, db } = await setup(t);
+  const observer = await signIn(url, "carol");
+  const device1 = await signIn(url, "alice");
+  const device2 = await signIn(url, "alice");
+
+  const onlineEvent = observer.events.find(
+    e => e.type === "presence" && e.login === "alice" && e.online === true
+  );
+  assert.ok(onlineEvent, "первый вход должен сообщить о появлении онлайн");
+
+  await device1.close();
+  await pause();
+
+  const stillOnline = (await observer.req("users", { query: "alice" })).users
+    .find(u => u.login === "alice");
+  assert.strictEqual(stillOnline.online, true, "второе устройство удерживает статус онлайн");
+  assert.strictEqual(db.prepare("SELECT last_seen FROM users WHERE login = 'alice'").get().last_seen, null);
+
+  await device2.close();
+  await pause();
+
+  const offline = (await observer.req("users", { query: "alice" })).users
+    .find(u => u.login === "alice");
+  assert.strictEqual(offline.online, false);
+  assert.ok(typeof offline.lastSeen === "number" && offline.lastSeen > 0);
+
+  const offlineEvent = observer.events.findLast(
+    e => e.type === "presence" && e.login === "alice" && e.online === false
+  );
+  assert.ok(offlineEvent, "последнее отключение должно сообщить offline");
+  assert.strictEqual(offlineEvent.lastSeen, offline.lastSeen);
+
+  await observer.close();
 });

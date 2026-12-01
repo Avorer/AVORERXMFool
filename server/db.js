@@ -90,6 +90,12 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
       COALESCE((SELECT MAX(msg.id) FROM messages msg WHERE msg.chat_id = m.chat_id), 0)
     FROM members m;
   `);
+
+  const userColumns = db.prepare("PRAGMA table_info(users)").all();
+  if (!userColumns.some(column => column.name === "last_seen")) {
+    db.exec("ALTER TABLE users ADD COLUMN last_seen INTEGER");
+  }
+
   return db;
 }
 

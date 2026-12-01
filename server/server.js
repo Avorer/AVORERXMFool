@@ -96,13 +96,43 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
   }
 
   const onlineIds = () => new Set([...wss.clients].map(ws => sessionUser(ws)?.id).filter(Boolean));
+
+  function broadcastPresence(userId, online) {
+    const user = sql("SELECT login, last_seen FROM users WHERE id = ?").get(userId);
+    if (!user) return;
+    const event = {
+      type: "presence",
+      login: user.login,
+      online,
+      lastSeen: user.last_seen ?? null
+    };
+    for (const client of wss.clients) {
+      if (sessionUser(client)) push(client, event);
+    }
+  }
+
+  function markOfflineIfLast(userId, except = null) {
+    if (!userId) return;
+    for (const client of wss.clients) {
+      if (client === except) continue;
+      if (sessionUser(client)?.id === userId) return;
+    }
+    const lastSeen = Date.now();
+    const result = sql("UPDATE users SET last_seen = ? WHERE id = ?").run(lastSeen, userId);
+    if (result.changes) broadcastPresence(userId, false);
+  }
+
   const memberIds = chatId => sql("SELECT user_id FROM members WHERE chat_id = ?").all(chatId).map(r => r.user_id);
 
   function openSession(ws, userId) {
+    const wasOnline = onlineIds().has(userId);
     const token = crypto.randomBytes(32).toString("base64url");
     sql("DELETE FROM sessions WHERE expires_at <= ?").run(Date.now());
-    sql("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)").run(sha(token), userId, Date.now() + SESSION_MS);
-    ws.session = sha(token);
+    const tokenHash = sha(token);
+    sql("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)").run(tokenHash, userId, Date.now() + SESSION_MS);
+    ws.session = tokenHash;
+    ws.userId = userId;
+    if (!wasOnline) broadcastPresence(userId, true);
     return token;
   }
 
@@ -132,21 +162,80 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
     return { id: chat.id, type: "dm", name: peer ? peer.login : "удалён" };
   }
 
-  const MESSAGE = `SELECT m.id, m.chat_id AS chatId, m.text, m.created_at AS time, u.login AS "from"
+  const MESSAGE = `SELECT m.id, m.chat_id AS chatId, m.sender_id AS senderId,
+                   m.text, m.created_at AS time, u.login AS "from"
                    FROM messages m LEFT JOIN users u ON u.id = m.sender_id`;
+
+  function withReadReceipts(message) {
+    if (!message) return message;
+
+    const readers = sql(`SELECT u.login
+      FROM members m
+      JOIN users u ON u.id = m.user_id
+      JOIN chat_reads cr ON cr.chat_id = m.chat_id AND cr.user_id = m.user_id
+      WHERE m.chat_id = ? AND (? IS NULL OR m.user_id != ?)
+        AND cr.last_read_message_id >= ?
+      ORDER BY u.login`).all(
+        message.chatId, message.senderId, message.senderId, message.id
+      ).map(row => row.login);
+
+    const total = sql(`SELECT COUNT(*) AS count FROM members
+      WHERE chat_id = ? AND (? IS NULL OR user_id != ?)`)
+      .get(message.chatId, message.senderId, message.senderId).count;
+
+    return {
+      ...message,
+      readBy: { count: readers.length, total, readers }
+    };
+  }
 
   function history(chatId, before) {
     const rows = sql(MESSAGE + " WHERE m.chat_id = ? AND m.id < ? ORDER BY m.id DESC LIMIT ?")
       .all(chatId, Number(before) || Number.MAX_SAFE_INTEGER, PAGE + 1);
-    return { more: rows.length > PAGE, messages: rows.slice(0, PAGE).reverse() };
+    return {
+      more: rows.length > PAGE,
+      messages: rows.slice(0, PAGE).reverse().map(withReadReceipts)
+    };
   }
 
-  function markRead(chatId, userId) {
-    const last = sql("SELECT COALESCE(MAX(id), 0) AS id FROM messages WHERE chat_id = ?").get(chatId).id;
-    sql(`INSERT INTO chat_reads (chat_id, user_id, last_read_message_id) VALUES (?, ?, ?)
+  function markRead(chatId, userId, messageId, except = null) {
+    const last = messageId == null
+      ? sql("SELECT COALESCE(MAX(id), 0) AS id FROM messages WHERE chat_id = ?").get(chatId).id
+      : Number(messageId);
+
+    if (!Number.isSafeInteger(last) || last < 0) {
+      throw new Fail("Некорректный ID сообщения.");
+    }
+
+    const exists = last === 0 || sql(
+      "SELECT 1 FROM messages WHERE id = ? AND chat_id = ?"
+    ).get(last, chatId);
+
+    if (!exists) throw new Fail("Сообщение не найдено в этом чате.");
+
+    const current = sql(
+      "SELECT last_read_message_id FROM chat_reads WHERE chat_id = ? AND user_id = ?"
+    ).get(chatId, userId)?.last_read_message_id ?? 0;
+
+    const next = Math.max(current, last);
+
+    sql(`INSERT INTO chat_reads (chat_id, user_id, last_read_message_id)
+         VALUES (?, ?, ?)
          ON CONFLICT(chat_id, user_id) DO UPDATE SET
          last_read_message_id = MAX(chat_reads.last_read_message_id, excluded.last_read_message_id)`)
-      .run(chatId, userId, last);
+      .run(chatId, userId, next);
+
+    if (next > current) {
+      const user = sql("SELECT login FROM users WHERE id = ?").get(userId);
+      sendToUsers(memberIds(chatId), {
+        type: "read",
+        chatId,
+        login: user.login,
+        lastReadMessageId: next
+      }, except);
+    }
+
+    return next;
   }
 
   function getInvite(token) {
@@ -169,9 +258,11 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
 
   /* ---------- запросы вошедшего пользователя ---------- */
   const ACTIONS = {
-    logout(ws) {
+    logout(ws, me) {
       sql("DELETE FROM sessions WHERE token_hash = ?").run(ws.session);
       ws.session = null;
+      ws.userId = null;
+      markOfflineIfLast(me.id);
       return {};
     },
 
@@ -183,8 +274,12 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
     users(ws, me, data) {
       const query = cleanLogin(data.query).slice(0, 24);
       const online = onlineIds();
-      const rows = sql("SELECT id, login FROM users WHERE id != ? AND instr(login, ?) > 0 ORDER BY login LIMIT 200").all(me.id, query);
-      return { users: rows.map(u => ({ login: u.login, online: online.has(u.id) })) };
+      const rows = sql("SELECT id, login, last_seen FROM users WHERE id != ? AND instr(login, ?) > 0 ORDER BY login LIMIT 200").all(me.id, query);
+      return { users: rows.map(u => ({
+        login: u.login,
+        online: online.has(u.id),
+        lastSeen: u.last_seen ?? null
+      })) };
     },
 
     dialogs(ws, me) {
@@ -216,7 +311,7 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
         sql("INSERT INTO chat_reads (chat_id, user_id, last_read_message_id) VALUES (?, ?, 0)").run(id, peer.id);
         chat = { id, type: "dm" };
       }
-      markRead(chat.id, me.id);
+      markRead(chat.id, me.id, null, ws);
       return { chat: describe(me, chat), ...history(chat.id) };
     },
 
@@ -248,18 +343,27 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
       const chat = sql(`SELECT c.id, c.type, c.name FROM chats c JOIN members m ON m.chat_id = c.id
                         WHERE c.name_key = ? AND m.user_id = ?`).get(key, me.id);
       if (!chat) throw new Fail("У тебя нет такой группы.");
-      markRead(chat.id, me.id);
+      markRead(chat.id, me.id, null, ws);
       return { chat: describe(me, chat), ...history(chat.id) };
     },
 
     open(ws, me, data) { // повторное открытие после обрыва связи
       const chat = myChat(me, data.chatId);
-      markRead(chat.id, me.id);
+      markRead(chat.id, me.id, null, ws);
       return { chat: describe(me, chat), ...history(chat.id) };
     },
 
     history(ws, me, data) {
       return history(myChat(me, data.chatId).id, data.before);
+    },
+
+    read(ws, me, data) {
+      const chat = myChat(me, data.chatId);
+      if (!Number.isSafeInteger(data.messageId) || data.messageId < 1) {
+        throw new Fail("Некорректный ID сообщения.");
+      }
+      const lastReadMessageId = markRead(chat.id, me.id, data.messageId, ws);
+      return { chatId: chat.id, lastReadMessageId };
     },
 
     createInvite(ws, me, data) {
@@ -389,8 +493,12 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
     members(ws, me, data) {
       const chat = myGroup(me, data.chatId);
       const online = onlineIds();
-      const rows = sql("SELECT u.id, u.login FROM members m JOIN users u ON u.id = m.user_id WHERE m.chat_id = ? ORDER BY u.login").all(chat.id);
-      return { name: chat.name, members: rows.map(u => ({ login: u.login, online: online.has(u.id) })) };
+      const rows = sql("SELECT u.id, u.login, u.last_seen FROM members m JOIN users u ON u.id = m.user_id WHERE m.chat_id = ? ORDER BY u.login").all(chat.id);
+      return { name: chat.name, members: rows.map(u => ({
+        login: u.login,
+        online: online.has(u.id),
+        lastSeen: u.last_seen ?? null
+      })) };
     },
 
     leave(ws, me, data) {
@@ -425,7 +533,7 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
       if (ws.sent.length >= 10) throw new Fail("Слишком часто. Подожди пару секунд.");
       ws.sent.push(Date.now());
       const id = sql("INSERT INTO messages (chat_id, sender_id, text, created_at) VALUES (?, ?, ?, ?)").run(chat.id, me.id, text, Date.now()).lastInsertRowid;
-      const message = sql(MESSAGE + " WHERE m.id = ?").get(id);
+      const message = withReadReceipts(sql(MESSAGE + " WHERE m.id = ?").get(id));
       for (const userId of memberIds(chat.id)) {
         // для диалога у каждой стороны своё название — имя собеседника
         sendToUsers([userId], { type: "message", message, chat: describe({ id: userId }, chat) }, ws);
@@ -442,6 +550,7 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
       for (const client of wss.clients) {
         if (client !== ws && sessionUser(client)) push(client, { type: "renamed", from: me.login, to: login });
       }
+      broadcastPresence(me.id, true);
       return { login };
     },
 
@@ -514,9 +623,28 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
       return { login: user.login, token: openSession(ws, user.id) };
     }
     if (data.type === "resume") {
+      const previousUserId = ws.userId;
+      const previousUser = sessionUser(ws);
       ws.session = sha(String(data.token));
       const user = sessionUser(ws);
-      if (!user) { ws.session = null; throw new Fail("Сеанс истёк, войди заново.", "auth"); }
+
+      if (!user) {
+        ws.session = null;
+        ws.userId = null;
+        markOfflineIfLast(previousUserId, ws);
+        throw new Fail("Сеанс истёк, войди заново.", "auth");
+      }
+
+      const wasOnline = previousUser?.id === user.id ||
+        [...wss.clients].some(client => client !== ws && sessionUser(client)?.id === user.id);
+
+      ws.userId = user.id;
+
+      if (previousUserId && previousUserId !== user.id) {
+        markOfflineIfLast(previousUserId, ws);
+      }
+      if (!wasOnline) broadcastPresence(user.id, true);
+
       return { login: user.login };
     }
     const me = sessionUser(ws);
@@ -545,13 +673,25 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
         } finally { waiting--; }
       });
     });
+    ws.on("close", () => {
+      const userId = ws.userId;
+      ws.session = null;
+      ws.userId = null;
+      markOfflineIfLast(userId, ws);
+    });
   });
 
   // пинг держит соединение живым через Cloudflare и убирает «мёртвые»
   const heartbeat = setInterval(() => {
     for (const ws of wss.clients) {
       if (!ws.alive) { ws.terminate(); continue; }
-      if (ws.session && !sessionUser(ws)) { ws.session = null; push(ws, { type: "kicked" }); }
+      if (ws.session && !sessionUser(ws)) {
+        const userId = ws.userId;
+        ws.session = null;
+        ws.userId = null;
+        push(ws, { type: "kicked" });
+        markOfflineIfLast(userId, ws);
+      }
       ws.alive = false;
       ws.ping();
     }

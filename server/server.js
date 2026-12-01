@@ -149,6 +149,24 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
       .run(chatId, userId, last);
   }
 
+  function getInvite(token) {
+    if (typeof token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(token))
+      throw new Fail("Недействительная ссылка-приглашение.", "invite_invalid");
+    const invite = sql(`SELECT i.*, c.name AS group_name, c.type AS group_type
+      FROM group_invites i JOIN chats c ON c.id = i.chat_id
+      WHERE i.token_hash = ?`).get(sha(token));
+    if (!invite) throw new Fail("Ссылка-приглашение не найдена.", "invite_invalid");
+    return invite;
+  }
+
+  function checkInviteActive(invite) {
+    if (invite.revoked_at) throw new Fail("Ссылка-приглашение отозвана.", "invite_revoked");
+    if (invite.expires_at !== null && invite.expires_at <= Date.now())
+      throw new Fail("Срок действия ссылки истёк.", "invite_expired");
+    if (invite.max_uses !== null && invite.uses_count >= invite.max_uses)
+      throw new Fail("Лимит использований ссылки исчерпан.", "invite_exhausted");
+  }
+
   /* ---------- запросы вошедшего пользователя ---------- */
   const ACTIONS = {
     logout(ws) {
@@ -242,6 +260,117 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
 
     history(ws, me, data) {
       return history(myChat(me, data.chatId).id, data.before);
+    },
+
+    createInvite(ws, me, data) {
+      const chat = myGroup(me, data.chatId);
+      const hours = data.expiresInHours;
+      const maxUses = data.maxUses;
+
+      if (hours !== undefined && hours !== null &&
+          (!Number.isSafeInteger(hours) || hours < 1 || hours > 8760))
+        throw new Fail("Срок действия должен быть от 1 часа до 365 дней.");
+      if (maxUses !== undefined && maxUses !== null &&
+          (!Number.isSafeInteger(maxUses) || maxUses < 1 || maxUses > 1000))
+        throw new Fail("Лимит использований должен быть от 1 до 1000.");
+
+      const token = crypto.randomBytes(32).toString("base64url");
+      const now = Date.now();
+      const expiresAt = hours == null ? null : now + hours * 3600000;
+      const limit = maxUses == null ? null : maxUses;
+
+      sql(`INSERT INTO group_invites
+        (chat_id, token_hash, created_by, created_at, expires_at, max_uses)
+        VALUES (?, ?, ?, ?, ?, ?)`)
+        .run(chat.id, sha(token), me.id, now, expiresAt, limit);
+
+      return {
+        url: "https://xml.mazafakers.ru/?invite=" + token,
+        createdAt: now,
+        expiresAt,
+        maxUses: limit,
+        usesCount: 0
+      };
+    },
+
+    listInvites(ws, me, data) {
+      const chat = myGroup(me, data.chatId);
+      const now = Date.now();
+      const rows = sql(`SELECT id, created_at AS createdAt, expires_at AS expiresAt,
+        max_uses AS maxUses, uses_count AS usesCount, revoked_at AS revokedAt
+        FROM group_invites WHERE chat_id = ? ORDER BY created_at DESC`).all(chat.id);
+
+      return { invites: rows.map(row => ({
+        ...row,
+        revoked: row.revokedAt !== null,
+        expired: row.expiresAt !== null && row.expiresAt <= now,
+        exhausted: row.maxUses !== null && row.usesCount >= row.maxUses
+      })) };
+    },
+
+    revokeInvite(ws, me, data) {
+      const chat = myGroup(me, data.chatId);
+      const id = Number(data.inviteId);
+      if (!Number.isSafeInteger(id) || id < 1) throw new Fail("Некорректный идентификатор ссылки.");
+      const result = sql(`UPDATE group_invites SET revoked_at = ?
+        WHERE id = ? AND chat_id = ? AND revoked_at IS NULL`).run(Date.now(), id, chat.id);
+      if (!result.changes) throw new Fail("Активная ссылка не найдена.");
+      return { revoked: true, inviteId: id };
+    },
+
+    checkInvite(ws, me, data) {
+      const invite = getInvite(data.token);
+      checkInviteActive(invite);
+      const alreadyMember = memberIds(invite.chat_id).includes(me.id);
+      const count = sql("SELECT COUNT(*) AS n FROM members WHERE chat_id = ?").get(invite.chat_id).n;
+      return {
+        chat: { id: invite.chat_id, type: "group", name: invite.group_name },
+        membersCount: count,
+        alreadyMember,
+        expiresAt: invite.expires_at,
+        maxUses: invite.max_uses,
+        usesCount: invite.uses_count,
+        remainingUses: invite.max_uses === null ? null : invite.max_uses - invite.uses_count
+      };
+    },
+
+    joinByInvite(ws, me, data) {
+      let invite, chat, previousMembers;
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        invite = getInvite(data.token);
+        checkInviteActive(invite);
+        if (invite.group_type !== "group") throw new Fail("Приглашение ведёт не в группу.");
+        if (memberIds(invite.chat_id).includes(me.id))
+          throw new Fail("Ты уже состоишь в этой группе.", "already_member");
+
+        chat = { id: invite.chat_id, type: "group", name: invite.group_name };
+        previousMembers = memberIds(chat.id);
+
+        sql("INSERT INTO members (chat_id, user_id) VALUES (?, ?)").run(chat.id, me.id);
+        const last = sql("SELECT COALESCE(MAX(id), 0) AS id FROM messages WHERE chat_id = ?").get(chat.id).id;
+        sql(`INSERT INTO chat_reads (chat_id, user_id, last_read_message_id)
+          VALUES (?, ?, ?)`).run(chat.id, me.id, last);
+
+        const updated = sql(`UPDATE group_invites SET uses_count = uses_count + 1
+          WHERE id = ? AND revoked_at IS NULL
+          AND (expires_at IS NULL OR expires_at > ?)
+          AND (max_uses IS NULL OR uses_count < max_uses)`).run(invite.id, Date.now());
+        if (updated.changes !== 1)
+          throw new Fail("Ссылка больше недействительна.", "invite_unavailable");
+
+        db.exec("COMMIT");
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+
+      sendToUsers([me.id], { type: "invited", chat: describe(me, chat), by: me.login }, ws);
+      sendToUsers(previousMembers, {
+        type: "group_event", chatId: chat.id, chat: chat.name,
+        text: me.login + " вступил в группу по ссылке"
+      });
+      return { chat: describe(me, chat), joined: true };
     },
 
     invite(ws, me, data) {

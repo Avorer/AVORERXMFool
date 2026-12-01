@@ -71,6 +71,20 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
       PRIMARY KEY (chat_id, user_id)
     );
 
+    CREATE TABLE IF NOT EXISTS group_invites (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+      token_hash TEXT NOT NULL UNIQUE,
+      created_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER,
+      max_uses INTEGER CHECK (max_uses IS NULL OR max_uses > 0),
+      uses_count INTEGER NOT NULL DEFAULT 0 CHECK (uses_count >= 0),
+      revoked_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS group_invites_chat
+      ON group_invites (chat_id, created_at);
+
     INSERT OR IGNORE INTO chat_reads (chat_id, user_id, last_read_message_id)
     SELECT m.chat_id, m.user_id,
       COALESCE((SELECT MAX(msg.id) FROM messages msg WHERE msg.chat_id = m.chat_id), 0)

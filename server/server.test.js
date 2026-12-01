@@ -236,3 +236,101 @@ test("смена логина и пароля, выход отзывает се�
   assert.strictEqual((await a.req("whoami")).code, "auth");
   await signIn(url, "alisa", "brand-new-pass");
 });
+
+test("ссылки-приглашения: создание, просмотр, вступление и уведомления", async t => {
+  const { url, db } = await setup(t);
+  const a = await signIn(url, "alice");
+  const b = await signIn(url, "bob");
+  const c = await signIn(url, "carol");
+
+  const { chat } = await a.req("createGroup", { name: "Invite Test" });
+
+  const created = await a.req("createInvite", { chatId: chat.id });
+  assert.ok(created.ok, created.error);
+  assert.match(created.url, /^https:\/\/xml\.mazafakers\.ru\/\?invite=[A-Za-z0-9_-]{43}$/);
+
+  const token = new URL(created.url).searchParams.get("invite");
+
+  const listed = await a.req("listInvites", { chatId: chat.id });
+  assert.ok(listed.ok, listed.error);
+  assert.strictEqual(listed.invites.length, 1);
+  assert.strictEqual(listed.invites[0].usesCount, 0);
+  assert.ok(!JSON.stringify(listed.invites).includes(token));
+
+  const preview = await b.req("checkInvite", { token });
+  assert.ok(preview.ok, preview.error);
+  assert.strictEqual(preview.chat.id, chat.id);
+  assert.strictEqual(preview.chat.name, "Invite Test");
+  assert.strictEqual(preview.alreadyMember, false);
+  assert.strictEqual(preview.remainingUses, null);
+
+  const joined = await b.req("joinByInvite", { token });
+  assert.ok(joined.ok, joined.error);
+  assert.strictEqual(joined.joined, true);
+  assert.strictEqual(joined.chat.id, chat.id);
+
+  assert.strictEqual((await b.req("joinByInvite", { token })).code, "already_member");
+
+  await pause();
+  assert.ok(a.events.some(e => e.type === "group_event" && e.text.includes("bob")));
+  assert.ok((await b.req("members", { chatId: chat.id })).members.some(m => m.login === "bob"));
+
+  const ownPreview = await b.req("checkInvite", { token });
+  assert.ok(ownPreview.ok, ownPreview.error);
+  assert.strictEqual(ownPreview.alreadyMember, true);
+
+  assert.ok(!(await c.req("createInvite", { chatId: chat.id })).ok);
+  assert.ok(!(await c.req("listInvites", { chatId: chat.id })).ok);
+  assert.ok(!(await c.req("revokeInvite", { chatId: chat.id, inviteId: listed.invites[0].id })).ok);
+
+  assert.strictEqual(db.prepare("SELECT uses_count AS n FROM group_invites").get().n, 1);
+});
+
+test("ссылки-приглашения: лимит, отзыв, срок действия и ошибки", async t => {
+  const { url, db } = await setup(t);
+  const a = await signIn(url, "alice");
+  const b = await signIn(url, "bob");
+  const c = await signIn(url, "carol");
+
+  const { chat } = await a.req("createGroup", { name: "Invite Limits" });
+
+  assert.ok(!(await a.req("createInvite", { chatId: chat.id, expiresInHours: 0 })).ok);
+  assert.ok(!(await a.req("createInvite", { chatId: chat.id, maxUses: 1001 })).ok);
+
+  const limited = await a.req("createInvite", { chatId: chat.id, maxUses: 1 });
+  assert.ok(limited.ok, limited.error);
+  const limitedToken = new URL(limited.url).searchParams.get("invite");
+
+  const preview = await b.req("checkInvite", { token: limitedToken });
+  assert.ok(preview.ok, preview.error);
+  assert.strictEqual(preview.remainingUses, 1);
+
+  assert.ok((await b.req("joinByInvite", { token: limitedToken })).ok);
+  assert.strictEqual((await c.req("checkInvite", { token: limitedToken })).code, "invite_exhausted");
+  assert.strictEqual((await c.req("joinByInvite", { token: limitedToken })).code, "invite_exhausted");
+
+  const revocable = await a.req("createInvite", { chatId: chat.id });
+  assert.ok(revocable.ok, revocable.error);
+  const revocableToken = new URL(revocable.url).searchParams.get("invite");
+  const revocableId = db.prepare("SELECT id FROM group_invites WHERE chat_id = ? AND max_uses IS NULL ORDER BY id DESC LIMIT 1").get(chat.id).id;
+
+  assert.ok((await a.req("revokeInvite", { chatId: chat.id, inviteId: revocableId })).ok);
+  assert.strictEqual((await c.req("checkInvite", { token: revocableToken })).code, "invite_revoked");
+
+  const expiring = await a.req("createInvite", { chatId: chat.id, expiresInHours: 1 });
+  assert.ok(expiring.ok, expiring.error);
+  const expiringToken = new URL(expiring.url).searchParams.get("invite");
+  const expiringId = db.prepare("SELECT id FROM group_invites WHERE chat_id = ? ORDER BY id DESC LIMIT 1").get(chat.id).id;
+
+  db.prepare("UPDATE group_invites SET expires_at = ? WHERE id = ?").run(Date.now() - 1000, expiringId);
+  assert.strictEqual((await c.req("checkInvite", { token: expiringToken })).code, "invite_expired");
+
+  assert.strictEqual((await c.req("checkInvite", { token: "invalid" })).code, "invite_invalid");
+  assert.strictEqual((await c.req("joinByInvite", { token: "invalid" })).code, "invite_invalid");
+
+  const list = await a.req("listInvites", { chatId: chat.id });
+  assert.ok(list.ok, list.error);
+  assert.ok(list.invites.some(i => i.revoked));
+  assert.ok(list.invites.some(i => i.expired));
+  assert.ok(list.invites.some(i => i.exhausted));
+});

@@ -1,97 +1,156 @@
-# AVORERXM
+# AVORERXM — мой сервер
 
-Мессенджер в браузере в стиле терминала avorerx.ru. Всё управление идёт командами, вход тоже:
-набери `login`, потом логин и пароль (пароль на экране скрыт).
+Это мой рабочий репозиторий **backend** мессенджера AVORERXM. README предназначен только для обслуживания моего действующего сервера — это не инструкция по развёртыванию проекта на чужих компьютерах.
 
-- `docs/` — сайт (GitHub Pages)
-- `server/` — сервер Node.js и база SQLite (работают на твоём ПК)
+## Что где находится
 
-База лежит в `server/data/` и в Git не попадает. Не загружай эту папку на GitHub вручную.
+- `server/server.js` — WebSocket/API, авторизация, чаты, группы, присутствие и операции аккаунта.
+- `server/db.js` — SQLite, схема БД и миграции.
+- `server/email.js` — отправка писем через Resend.
+- `server/admin.js` — локальное управление аккаунтами.
+- `server/server.test.js` — автоматические тесты backend.
+- `server/package.json` — команды запуска и тестирования.
+- `server/data/avorerxm.db` — рабочая база пользователей, переписок и других данных. **В GitHub не загружается.**
+- `server/config.json` — рабочая конфигурация сервера. **В GitHub не загружается.**
+- `/etc/avorerxm.env` — секреты `RESEND_API_KEY` и `EMAIL_CODE_SECRET`. Файл доступен root, его содержимое нельзя публиковать или копировать в репозиторий.
+- `/etc/systemd/system/avorerxm.service.d/resend.conf` — подключает файл с переменными окружения к службе backend.
 
-## 1. Запуск на ПК
+Фронтенд находится отдельно: [Avorer/AVORERXML](https://github.com/Avorer/AVORERXML). Его сайт — https://xm.avorerxml.ru. Backend доступен через https://xm-api.avorerxml.ru, WebSocket-путь — `/ws`.
 
-Нужен Node.js 22.13 или новее. SQLite встроен в Node, отдельно ставить не надо.
+## Мой действующий сервер
 
-    cd server
-    npm install
-    npm run user -- add avorer
-    npm run user -- add friend
-    npm start
+- ОС: Linux Mint 22.3 XFCE.
+- Локальная копия backend: `~/avorerxmfool`.
+- Рабочая папка Node.js: `~/avorerxmfool/server`.
+- Локальный порт: `3000`.
+- Служба backend: `avorerxm.service`.
+- Служба Cloudflare Tunnel: `cloudflared-avorerxm.service`.
+- Публичный API: `https://xm-api.avorerxml.ru`.
 
-Открой http://localhost:3000. Это уже рабочий мессенджер. Для проверки переписки
-зайди вторым пользователем в режиме инкогнито.
+Сервер работает через Cloudflare Tunnel. Белый IP для этой схемы не требуется. Для обычного обновления фронтенда перезапускать backend не нужно.
 
-## 2. Пользователи (регистрации на сайте нет)
+## Проверка и обслуживание
 
-    npm run user -- add <login>      создать
-    npm run user -- list             список
-    npm run user -- passwd <login>   сбросить пароль
-    npm run user -- del <login>      удалить (вместе с личными диалогами)
+Все команды ниже выполняю на своём серверном ПК.
 
-Логин: 3–24 символа, латиница, цифры, `.`, `_`, `-`. Регистр не важен. Пароль: от 8 символов.
-Сам пользователь меняет их командами `rename` и `passwd`.
+### Проверить backend
 
-## 3. Cloudflare Tunnel
+```bash
+sudo systemctl status avorerxm.service --no-pager
+sudo journalctl -u avorerxm.service -n 100 --no-pager
+```
 
-Быстрая проверка без настройки домена:
+### Проверить туннель
 
-    cloudflared tunnel --url http://localhost:3000
+```bash
+sudo systemctl status cloudflared-avorerxm.service --no-pager
+sudo journalctl -u cloudflared-avorerxm.service -n 50 --no-pager
+```
 
-Появится адрес вида `https://слова.trycloudflare.com`. В `docs/js/config.js` впиши
-`wss://слова.trycloudflare.com/ws`. После перезапуска туннеля адрес меняется.
+### Проверить код перед публикацией
 
-Постоянный адрес (домен avorerx.ru должен обслуживаться DNS Cloudflare):
+```bash
+cd ~/avorerxmfool/server
+node --check server.js
+npm test
+```
 
-    cloudflared tunnel login
-    cloudflared tunnel create avorerxm
-    cloudflared tunnel route dns avorerxm xm-api.avorerx.ru
-    cloudflared tunnel run --url http://localhost:3000 avorerxm
+### Обновить backend после изменений в GitHub
 
-Этот адрес уже вписан в `docs/js/config.js`.
-Перед переносом DNS домена в Cloudflare проверь, что перенеслись все записи, иначе визитка может перестать открываться.
+Сначала проверить локальные изменения. Не выполнять `pull` вслепую: в рабочей копии могут быть мои незакоммиченные правки или резервные файлы.
 
-## 4. GitHub Pages
+```bash
+cd ~/avorerxmfool
+git status -sb
+git fetch origin
+git status -sb
+```
 
-1. Создай репозиторий `AVORERXM` и загрузи в него содержимое этой папки.
-2. Settings → Pages → Deploy from a branch → `main`, папка `/docs`.
-3. Желательно задать там же Custom domain `xm.avorerx.ru`, а в DNS добавить
-   CNAME `xm` → `avorer.github.io`. Включи Enforce HTTPS.
+Только если локальные изменения проверены и обновление можно безопасно применить:
 
-Свой поддомен лучше, чем `avorer.github.io/AVORERXM`: у всех проектов на `avorer.github.io`
-общее хранилище браузера, и их скрипты могли бы прочитать ключ твоего сеанса.
+```bash
+git pull --ff-only origin main
+cd server
+npm test
+```
 
-## 5. Разрешённые адреса сайта
+После успешных тестов применить новый код перезапуском backend:
 
-Сервер принимает подключения только с адресов из списка. По умолчанию это
-`https://xm.avorerx.ru` и `https://avorer.github.io`. Чтобы изменить список, скопируй
-`server/config.example.json` в `server/config.json`, поправь и перезапусти сервер.
-Адрес пишется без пути и без `/` в конце. Если останешься на своём поддомене,
-убери `https://avorer.github.io` из списка.
+```bash
+sudo systemctl restart avorerxm.service
+sudo systemctl status avorerxm.service --no-pager
+sudo journalctl -u avorerxm.service -n 40 --no-pager
+```
 
-## Команды
+Перезапускать службу нужно после обновления кода backend, а не после изменения фронтенда. Не перезапускать и не менять службы, DNS или туннель без необходимости.
 
-| Команда | Что делает |
-|---|---|
-| help | список команд |
-| login, logout, exit | вход, выход из аккаунта, завершение сессии |
-| whoami | о текущем пользователе |
-| users, find <login> | список и поиск пользователей |
-| chat <login> | личный диалог |
-| groups | мои группы |
-| group create <name> / open <name> | создать / открыть группу |
-| group invite <login> / members / leave | пригласить, участники, выйти |
-| send <message> | отправить в открытый чат |
-| history, close | ранние сообщения, закрыть чат |
-| rename, passwd | сменить логин, пароль |
-| music, theme, fullscreen, clear | музыка, тема, полный экран, очистка |
+### Управление аккаунтами
 
-## Как это устроено
+Команды выполняются из папки `server`. Пароль вводится интерактивно и не должен передаваться прямо в командной строке.
 
-- Мессенджер работает, пока включён ПК и запущены `npm start` и туннель.
-- Пароли хранятся только в виде хешей scrypt. Сеанс живёт 30 дней.
-- Сообщения лежат в базе без шифрования: владелец ПК может их прочитать. Это не сквозное шифрование.
-- После 5 неверных паролей к одному логину с одного IP вход блокируется на 5 минут.
-- Новый участник группы видит всю её историю. Пригласить может любой участник.
-- Названия групп уникальны на весь сервер. Опустевшая группа удаляется.
-- Для резервной копии останови сервер и скопируй папку `server/data/`.
-- Тесты: `npm test`.
+```bash
+cd ~/avorerxmfool/server
+npm run user -- list
+npm run user -- add <логин>
+npm run user -- passwd <логин>
+npm run user -- del <логин>
+```
+
+`del` удаляет аккаунт и его личные диалоги. Перед удалением убедиться, что это действительно нужно.
+
+## Резервные копии
+
+Резервные копии хранятся **на отдельном физическом HDD**, смонтированном в `/mnt/avorerxm-backups`. Системный диск и диск с резервными копиями раздельные.
+
+Структура каталога:
+
+- `/mnt/avorerxm-backups/database/` — резервные копии SQLite-базы.
+- `/mnt/avorerxm-backups/full-server/` — полные копии серверных файлов.
+- `/mnt/avorerxm-backups/logs/` — журналы выполнения резервного копирования.
+
+Настроенное расписание:
+- полная копия сервера — ежедневно в **03:00**;
+- копия базы данных — ежедневно в **09:00** и **21:00**.
+
+Проверить, что отдельный диск действительно подключён, и посмотреть резервные копии:
+
+```bash
+findmnt /mnt/avorerxm-backups
+lsblk -f
+du -h --max-depth=2 /mnt/avorerxm-backups
+find /mnt/avorerxm-backups -maxdepth 2 -type f -printf '%TY-%Tm-%Td %TH:%TM  %s bytes  %p\n' | sort
+```
+
+Если `findmnt` не показывает точку монтирования, **не копировать файлы в этот каталог**: иначе они могут попасть на системный диск вместо отдельного HDD. Не удалять старые копии, пока не проверено, что более новые резервные копии существуют и читаются.
+
+Перед рискованными изменениями базы делать отдельную проверенную копию. Не восстанавливать базу поверх рабочей без остановки backend и проверки выбранного файла.
+
+## Важные особенности AVORERXM
+
+- Новые аккаунты создаются после подтверждения email.
+- Старые аккаунты без привязанной почты продолжают входить по логину и паролю; почту можно привязать позднее в настройках.
+- Восстановление пароля по email доступно после подтверждения адреса.
+- Письма отправляются через Resend от `AVORERXML <noreply@avorerxml.ru>`.
+- Пароли пользователей хранятся в виде хешей scrypt.
+- Переменные окружения и ключи Resend не хранить в GitHub, README, логах или командах, которые выводят их значения.
+- Переписка хранится в SQLite без сквозного шифрования. Не считать содержимое базы зашифрованным от администратора сервера.
+
+## Что нельзя отправлять в GitHub
+
+Не добавлять в коммиты:
+
+- `server/data/` и файлы базы данных;
+- `server/config.json`;
+- `/etc/avorerxm.env` и любые ключи/токены;
+- резервные копии `*.before-*` и каталоги резервного копирования.
+
+В репозитории есть `server/config.example.json` — это старый шаблон. В нём могут оставаться прежние домены; **не копировать его поверх действующего `server/config.json`** без отдельной проверки.
+
+Для Git использовать точечное добавление нужных файлов, а не бездумное `git add -A`. Перед каждым коммитом проверять:
+
+```bash
+cd ~/avorerxmfool
+git status -sb
+git diff --check
+git diff --cached --stat
+```

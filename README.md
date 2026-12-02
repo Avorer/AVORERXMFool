@@ -19,7 +19,9 @@
 
 ## Мой действующий сервер
 
-- ОС: Linux Mint 22.3 XFCE.
+- ОС: Debian GNU/Linux 13 (Trixie), версия Debian 13.7.
+- Архитектура: amd64 (x86_64).
+- Ядро Linux на момент проверки: 6.12.107+deb13-amd64.
 - Локальная копия backend: `~/avorerxmfool`.
 - Рабочая папка Node.js: `~/avorerxmfool/server`.
 - Локальный порт: `3000`.
@@ -118,7 +120,7 @@ npm run user -- del <логин>
 findmnt /mnt/avorerxm-backups
 lsblk -f
 du -h --max-depth=2 /mnt/avorerxm-backups
-find /mnt/avorerxm-backups -maxdepth 2 -type f -printf '%TY-%Tm-%Td %TH:%TM  %s bytes  %p\n' | sort
+find /mnt/avorerxm-backups -maxdepth 2 -type f -printf '%TY-%Tm-%Td %TH:%TM  %s bytes  %p\\n' | sort
 ```
 
 Если `findmnt` не показывает точку монтирования, **не копировать файлы в этот каталог**: иначе они могут попасть на системный диск вместо отдельного HDD. Не удалять старые копии, пока не проверено, что более новые резервные копии существуют и читаются.

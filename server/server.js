@@ -5,6 +5,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { WebSocketServer } = require("ws");
 const { openDb, hashPassword, checkPassword, cleanLogin, validPassword, LOGIN_RE, PASSWORD_MIN } = require("./db");
+const { sendEmail: sendEmailViaResend } = require("./email");
 
 const SESSION_MS = 30 * 24 * 3600 * 1000;
 const PAGE = 50;
@@ -23,7 +24,7 @@ function loadConfig() {
   return JSON.parse(fs.readFileSync(fs.existsSync(file) ? file : fallback, "utf8"));
 }
 
-function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
+function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmailViaResend, emailCodeSecret = process.env.EMAIL_CODE_SECRET || "" } = {}) {
   const sql = text => db.prepare(text);
   const sha = value => crypto.createHash("sha256").update(value).digest("hex");
   const dummyHash = hashPassword(crypto.randomBytes(16).toString("hex")); // чтобы по времени ответа нельзя было угадать логин
@@ -45,6 +46,230 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
       const list = recent(key), i = list.indexOf(stamp);
       if (i >= 0) list.splice(i, 1);
     });
+  }
+
+  /* ---------- подтверждение email ---------- */
+  const EMAIL_CODE_TTL = 10 * 60 * 1000;
+  const EMAIL_CODE_COOLDOWN = 60 * 1000;
+  const EMAIL_CODE_MAX_ATTEMPTS = 5;
+  const EMAIL_CODE_SECRET = emailCodeSecret;
+  const emailIpSends = new Map();
+
+  function normalizeEmail(value) {
+    return typeof value === "string" ? value.trim().toLowerCase() : "";
+  }
+
+  function validEmail(value) {
+    if (typeof value !== "string" || value.length > 254) return false;
+
+    const parts = value.split("@");
+    if (parts.length !== 2) return false;
+
+    const [local, domain] = parts;
+    if (!local || local.length > 64 || local.startsWith(".") ||
+        local.endsWith(".") || local.includes("..")) return false;
+
+    const allowed = "abcdefghijklmnopqrstuvwxyz0123456789.!#$%&'*+/=?^_`{|}~-";
+    if ([...local].some(char => !allowed.includes(char))) return false;
+
+    const labels = domain.split(".");
+    if (labels.length < 2) return false;
+
+    return labels.every(label => {
+      if (label.length < 1 || label.length > 63 ||
+          label.startsWith("-") || label.endsWith("-")) return false;
+      return [...label].every(char =>
+        "abcdefghijklmnopqrstuvwxyz0123456789-".includes(char)
+      );
+    });
+  }
+
+  function emailCodeHash(challengeId, code) {
+    if (!EMAIL_CODE_SECRET) throw new Fail("Почтовое подтверждение временно недоступно.", "email_unavailable");
+    return crypto.createHmac("sha256", EMAIL_CODE_SECRET)
+      .update(challengeId + ":" + code)
+      .digest("hex");
+  }
+
+  let lastEmailIpCleanup = 0;
+
+  function checkEmailIpLimit(ip) {
+    const now = Date.now();
+    const key = String(ip || "unknown");
+
+    if (now - lastEmailIpCleanup >= 60 * 1000) {
+      for (const [savedIp, times] of emailIpSends) {
+        const recentTimes = times.filter(time => now - time < 60 * 60 * 1000);
+        if (recentTimes.length) emailIpSends.set(savedIp, recentTimes);
+        else emailIpSends.delete(savedIp);
+      }
+      lastEmailIpCleanup = now;
+    }
+
+    const recent = (emailIpSends.get(key) || []).filter(time => now - time < 60 * 60 * 1000);
+    if (recent.length >= 10) throw new Fail("Слишком много запросов. Попробуй позже.", "rate_limit");
+    if (!emailIpSends.has(key) && emailIpSends.size >= 10000) {
+      throw new Fail("Слишком много запросов. Попробуй позже.", "rate_limit");
+    }
+
+    recent.push(now);
+    emailIpSends.set(key, recent);
+  }
+
+  async function createEmailChallenge({
+    ws, purpose, email, userId = null, payload = null, background = false
+  }) {
+    const now = Date.now();
+    const previous = sql(
+      "SELECT created_at, resend_after FROM email_challenges WHERE email = ? AND purpose = ? AND used_at IS NULL ORDER BY created_at DESC LIMIT 1"
+    ).get(email, purpose);
+
+    if (previous && previous.resend_after > now) {
+      throw new Fail("Повторно запросить код можно через минуту.", "cooldown");
+    }
+
+    const recentCount = sql(
+      "SELECT COUNT(*) AS n FROM email_challenges WHERE email = ? AND purpose = ? AND created_at > ?"
+    ).get(email, purpose, now - 60 * 60 * 1000).n;
+
+    if (recentCount >= 5) throw new Fail("Для этого адреса слишком много запросов. Попробуй позже.", "rate_limit");
+    checkEmailIpLimit(ws.ip);
+
+    const challengeId = crypto.randomBytes(24).toString("hex");
+    const code = String(crypto.randomInt(100000, 1000000));
+    const expiresAt = now + EMAIL_CODE_TTL;
+
+    sql(`INSERT INTO email_challenges
+      (id, user_id, purpose, email, code_hash, payload, attempts, send_count,
+       created_at, expires_at, resend_after, last_sent_at)
+      VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?)`)
+      .run(
+        challengeId, userId, purpose, email, emailCodeHash(challengeId, code),
+        payload ? JSON.stringify(payload) : null,
+        now, expiresAt, now + EMAIL_CODE_COOLDOWN, now
+      );
+
+    const delivery = () => sendEmail({
+      to: email,
+      subject: "Код подтверждения AVORERXML",
+      text: `Твой код подтверждения: ${code}\n\nКод действует 10 минут. Если ты не запрашивал его, просто проигнорируй это письмо.`,
+      html: `<p>Твой код подтверждения AVORERXML:</p><p style="font-size:28px;font-weight:bold;letter-spacing:6px">${code}</p><p>Код действует 10 минут. Если ты не запрашивал его, просто проигнорируй это письмо.</p>`
+    });
+
+    const invalidatePrevious = () => {
+      sql("UPDATE email_challenges SET used_at = ? WHERE email = ? AND purpose = ? AND id != ? AND used_at IS NULL")
+        .run(Date.now(), email, purpose, challengeId);
+    };
+
+    if (background) {
+      Promise.resolve()
+        .then(delivery)
+        .then(invalidatePrevious)
+        .catch(() => {
+          sql("DELETE FROM email_challenges WHERE id = ?").run(challengeId);
+        });
+    } else {
+      try {
+        await delivery();
+      } catch (error) {
+        sql("DELETE FROM email_challenges WHERE id = ?").run(challengeId);
+        throw new Fail("Не удалось отправить письмо. Проверь адрес и попробуй позже.", "email_send_failed");
+      }
+      invalidatePrevious();
+    }
+
+    return {
+      challengeId,
+      expiresIn: EMAIL_CODE_TTL / 1000,
+      resendAfter: EMAIL_CODE_COOLDOWN / 1000
+    };
+  }
+
+  function verifyEmailChallenge(challengeId, purpose, code, { consume = true } = {}) {
+    if (typeof challengeId !== "string" || challengeId.length > 100 ||
+        typeof code !== "string" || !/^\d{6}$/.test(code)) {
+      throw new Fail("Неверный или просроченный код.", "invalid_code");
+    }
+
+    const challenge = sql(
+      "SELECT * FROM email_challenges WHERE id = ? AND purpose = ? AND used_at IS NULL"
+    ).get(challengeId, purpose);
+
+    if (!challenge || challenge.expires_at <= Date.now() ||
+        challenge.attempts >= EMAIL_CODE_MAX_ATTEMPTS) {
+      throw new Fail("Неверный или просроченный код.", "invalid_code");
+    }
+
+    const actual = Buffer.from(emailCodeHash(challengeId, code), "hex");
+    const expected = Buffer.from(challenge.code_hash, "hex");
+    const matches = actual.length === expected.length &&
+      crypto.timingSafeEqual(actual, expected);
+
+    if (!matches) {
+      sql("UPDATE email_challenges SET attempts = attempts + 1 WHERE id = ?").run(challengeId);
+      throw new Fail("Неверный или просроченный код.", "invalid_code");
+    }
+
+    if (consume) {
+      sql("UPDATE email_challenges SET used_at = ? WHERE id = ?").run(Date.now(), challengeId);
+    }
+    return challenge;
+  }
+
+  async function startPasswordReset(ws, email) {
+    const user = sql(
+      "SELECT id FROM users WHERE lower(email) = ? AND email_verified_at IS NOT NULL"
+    ).get(email);
+
+    if (user) {
+      return await createEmailChallenge({
+        ws,
+        purpose: "password_reset",
+        email,
+        userId: user.id,
+        background: true
+      });
+    }
+
+    // Для неизвестного адреса создаём фиктивную заявку той же формы,
+    // но без отправки письма и без возможности подтвердить её кодом.
+    const now = Date.now();
+    const previous = sql(
+      "SELECT resend_after FROM email_challenges WHERE email = ? AND purpose = ? AND used_at IS NULL ORDER BY created_at DESC LIMIT 1"
+    ).get(email, "password_reset");
+
+    if (previous && previous.resend_after > now) {
+      throw new Fail("Повторно запросить код можно через минуту.", "cooldown");
+    }
+
+    const recentCount = sql(
+      "SELECT COUNT(*) AS n FROM email_challenges WHERE email = ? AND purpose = ? AND created_at > ?"
+    ).get(email, "password_reset", now - 60 * 60 * 1000).n;
+
+    if (recentCount >= 5) {
+      throw new Fail("Для этого адреса слишком много запросов. Попробуй позже.", "rate_limit");
+    }
+
+    checkEmailIpLimit(ws.ip);
+
+    const challengeId = crypto.randomBytes(24).toString("hex");
+    sql(`INSERT INTO email_challenges
+      (id, user_id, purpose, email, code_hash, payload, attempts, send_count,
+       created_at, expires_at, resend_after, last_sent_at)
+      VALUES (?, NULL, 'password_reset', ?, ?, NULL, 0, 1, ?, ?, ?, ?)`)
+      .run(
+        challengeId, email, crypto.randomBytes(32).toString("hex"),
+        now, now + EMAIL_CODE_TTL, now + EMAIL_CODE_COOLDOWN, now
+      );
+
+    sql("UPDATE email_challenges SET used_at = ? WHERE email = ? AND purpose = ? AND id != ? AND used_at IS NULL")
+      .run(now, email, "password_reset", challengeId);
+
+    return {
+      challengeId,
+      expiresIn: EMAIL_CODE_TTL / 1000,
+      resendAfter: EMAIL_CODE_COOLDOWN / 1000
+    };
   }
 
   /* ---------- HTTP: проверка живости и локальный просмотр сайта ---------- */
@@ -301,8 +526,14 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
     },
 
     whoami(ws, me) {
-      return { login: me.login, createdAt: me.created_at,
-        groups: sql("SELECT COUNT(*) AS n FROM members m JOIN chats c ON c.id = m.chat_id WHERE m.user_id = ? AND c.type = 'group'").get(me.id).n };
+      const account = sql("SELECT email, email_verified_at FROM users WHERE id = ?").get(me.id);
+      return {
+        login: me.login,
+        createdAt: me.created_at,
+        email: account.email,
+        emailVerified: account.email_verified_at !== null,
+        groups: sql("SELECT COUNT(*) AS n FROM members m JOIN chats c ON c.id = m.chat_id WHERE m.user_id = ? AND c.type = 'group'").get(me.id).n
+      };
     },
 
     users(ws, me, data) {
@@ -588,6 +819,167 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
       return { login };
     },
 
+    async emailCodeResend(ws, me, data) {
+      if (typeof data.challengeId !== "string" || !/^[a-f0-9]{48}$/.test(data.challengeId)) {
+        throw new Fail("Заявка не найдена или срок её действия истёк.", "invalid_challenge");
+      }
+
+      const previous = sql(
+        "SELECT * FROM email_challenges WHERE id = ? AND used_at IS NULL"
+      ).get(data.challengeId);
+
+      if (!previous || !["email_change", "password_change"].includes(previous.purpose) ||
+          previous.user_id !== me.id || previous.expires_at <= Date.now() ||
+          previous.attempts >= EMAIL_CODE_MAX_ATTEMPTS) {
+        throw new Fail("Заявка не найдена или срок её действия истёк.", "invalid_challenge");
+      }
+
+      if (previous.purpose === "password_change") {
+        const account = sql(
+          "SELECT email, email_verified_at FROM users WHERE id = ?"
+        ).get(me.id);
+
+        if (!account || !account.email || account.email_verified_at === null ||
+            account.email.toLowerCase() !== previous.email) {
+          throw new Fail("Заявка больше недействительна.", "invalid_challenge");
+        }
+      }
+
+      return await createEmailChallenge({
+        ws,
+        purpose: previous.purpose,
+        email: previous.email,
+        userId: me.id
+      });
+    },
+
+    async emailChangeStart(ws, me, data) {
+      const email = normalizeEmail(data.email);
+      if (!validEmail(email)) {
+        throw new Fail("Укажи корректный адрес электронной почты.", "invalid_email");
+      }
+
+      await confirmPassword(ws, me, data.password);
+
+      const current = sql("SELECT email, email_verified_at FROM users WHERE id = ?").get(me.id);
+      if (current.email && current.email.toLowerCase() === email && current.email_verified_at !== null) {
+        throw new Fail("Этот адрес уже привязан и подтверждён.", "email_unchanged");
+      }
+
+      const owner = sql(
+        "SELECT id FROM users WHERE lower(email) = ? AND email_verified_at IS NOT NULL"
+      ).get(email);
+      if (owner && owner.id !== me.id) {
+        throw new Fail("Этот email уже подтверждён в другом аккаунте.", "email_taken");
+      }
+
+      return await createEmailChallenge({
+        ws,
+        purpose: "email_change",
+        email,
+        userId: me.id
+      });
+    },
+
+    emailChangeVerify(ws, me, data) {
+      if (typeof data.challengeId !== "string" || !/^[a-f0-9]{48}$/.test(data.challengeId)) {
+        throw new Fail("Заявка не найдена или срок её действия истёк.", "invalid_challenge");
+      }
+
+      const pending = sql(
+        "SELECT * FROM email_challenges WHERE id = ? AND purpose = 'email_change' AND used_at IS NULL"
+      ).get(data.challengeId);
+
+      if (!pending || pending.user_id !== me.id || pending.expires_at <= Date.now()) {
+        throw new Fail("Заявка не найдена или срок её действия истёк.", "invalid_challenge");
+      }
+
+      const owner = sql(
+        "SELECT id FROM users WHERE lower(email) = ? AND email_verified_at IS NOT NULL"
+      ).get(pending.email);
+      if (owner && owner.id !== me.id) {
+        throw new Fail("Этот email уже подтверждён в другом аккаунте.", "email_taken");
+      }
+
+      const challenge = verifyEmailChallenge(data.challengeId, "email_change", data.code);
+      const result = sql(
+        "UPDATE users SET email = ?, email_verified_at = ? WHERE id = ?"
+      ).run(challenge.email, Date.now(), me.id);
+
+      if (!result.changes) {
+        throw new Fail("Аккаунт не найден.", "auth");
+      }
+
+      return { email: challenge.email, emailVerified: true };
+    },
+
+    async passwordChangeStart(ws, me, data) {
+      await confirmPassword(ws, me, data.password);
+
+      const account = sql(
+        "SELECT email, email_verified_at FROM users WHERE id = ?"
+      ).get(me.id);
+
+      if (!account || !account.email || account.email_verified_at === null) {
+        throw new Fail("Сначала привяжи и подтверди email в настройках профиля.", "email_required");
+      }
+
+      return await createEmailChallenge({
+        ws,
+        purpose: "password_change",
+        email: account.email,
+        userId: me.id
+      });
+    },
+
+    async passwordChangeVerify(ws, me, data) {
+      if (!validPassword(data.newPassword)) {
+        throw new Fail("Новый пароль должен содержать от " + PASSWORD_MIN + " до 128 символов.");
+      }
+
+      if (typeof data.challengeId !== "string" || !/^[a-f0-9]{48}$/.test(data.challengeId)) {
+        throw new Fail("Заявка не найдена или срок её действия истёк.", "invalid_challenge");
+      }
+
+      const pending = sql(
+        "SELECT * FROM email_challenges WHERE id = ? AND purpose = 'password_change' AND used_at IS NULL"
+      ).get(data.challengeId);
+
+      if (!pending || pending.user_id !== me.id || pending.expires_at <= Date.now()) {
+        throw new Fail("Заявка не найдена или срок её действия истёк.", "invalid_challenge");
+      }
+
+      const account = sql(
+        "SELECT email, email_verified_at FROM users WHERE id = ?"
+      ).get(me.id);
+
+      if (!account || !account.email || account.email_verified_at === null ||
+          account.email.toLowerCase() !== pending.email) {
+        throw new Fail("Заявка больше недействительна.", "invalid_challenge");
+      }
+
+      verifyEmailChallenge(data.challengeId, "password_change", data.code, { consume: false });
+      const passwordHash = await hashPassword(data.newPassword);
+
+      if (!sessionUser(ws)) {
+        throw new Fail("Сеанс завершён.", "auth");
+      }
+
+      const challenge = verifyEmailChallenge(data.challengeId, "password_change", data.code);
+      sql("UPDATE users SET password = ? WHERE id = ?").run(passwordHash, me.id);
+      sql("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?").run(me.id, ws.session);
+
+      for (const client of wss.clients) {
+        if (client !== ws && client.userId === me.id) {
+          client.session = null;
+          client.userId = null;
+          push(client, { type: "kicked" });
+        }
+      }
+
+      return { email: challenge.email };
+    },
+
     async passwd(ws, me, data) {
       if (!validPassword(data.next)) throw new Fail("Новый пароль: от " + PASSWORD_MIN + " до 128 символов.");
       await confirmPassword(ws, me, data.password);
@@ -596,7 +988,11 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
       sql("UPDATE users SET password = ? WHERE id = ?").run(hash, me.id);
       sql("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?").run(me.id, ws.session);
       for (const client of wss.clients) {
-        if (client !== ws && client.session && !sessionUser(client)) { client.session = null; push(client, { type: "kicked" }); }
+        if (client !== ws && client.userId === me.id) {
+          client.session = null;
+          client.userId = null;
+          push(client, { type: "kicked" });
+        }
       }
       return {};
     }
@@ -610,38 +1006,174 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
   }
 
   async function handle(ws, data) {
-    if (data.type === "register" && ws.origin === "https://xm.avorerxml.ru") {
-      const login = cleanLogin(data.login);
-      const password = typeof data.password === "string" ? data.password : "";
+    if (["register", "registerStart", "registerVerify"].includes(data.type) &&
+        ws.origin === "https://xm.avorerxml.ru") {
 
-      if (!LOGIN_RE.test(login)) {
-        throw new Fail("Логин: 3–24 символа, латиница, цифры, точка, _ или -.");
-      }
-      if (!validPassword(password)) {
-        throw new Fail("Пароль должен содержать от " + PASSWORD_MIN + " до 128 символов.");
+      if (data.type === "register") {
+        throw new Fail("Используй регистрацию с подтверждением email.", "email_verification_required");
       }
 
-      // Учитываем регистрацию в общем лимите запросов с одного IP.
-      // Успешную регистрацию из лимита не исключаем.
-      attempt(ws, login);
+      if (data.type === "registerStart") {
+        const login = cleanLogin(data.login);
+        const password = typeof data.password === "string" ? data.password : "";
+        const email = normalizeEmail(data.email);
 
-      if (sql("SELECT 1 FROM users WHERE login = ?").get(login)) {
-        throw new Fail("Этот логин уже занят.");
-      }
-
-      const hash = await hashPassword(password);
-      let result;
-      try {
-        result = sql("INSERT INTO users (login, password, created_at) VALUES (?, ?, ?)")
-          .run(login, hash, Date.now());
-      } catch (error) {
-        if (String(error.message).indexOf("UNIQUE constraint failed") >= 0) {
-          throw new Fail("Этот логин уже занят.");
+        if (!LOGIN_RE.test(login)) {
+          throw new Fail("Логин: 3–24 символа, латиница, цифры, точка, _ или -.");
         }
-        throw error;
+        if (!validPassword(password)) {
+          throw new Fail("Пароль должен содержать от " + PASSWORD_MIN + " до 128 символов.");
+        }
+        if (!validEmail(email)) {
+          throw new Fail("Укажи корректный адрес электронной почты.", "invalid_email");
+        }
+
+        attempt(ws, login);
+
+        if (sql("SELECT 1 FROM users WHERE login = ?").get(login)) {
+          throw new Fail("Этот логин уже занят.", "login_taken");
+        }
+        if (sql("SELECT 1 FROM users WHERE lower(email) = ? AND email_verified_at IS NOT NULL").get(email)) {
+          throw new Fail("Этот email уже подтверждён в другом аккаунте.", "email_taken");
+        }
+
+        const passwordHash = await hashPassword(password);
+        return await createEmailChallenge({
+          ws,
+          purpose: "registration",
+          email,
+          payload: { login, passwordHash }
+        });
       }
 
-      return { login, token: openSession(ws, Number(result.lastInsertRowid)) };
+      if (data.type === "registerVerify") {
+        const challenge = verifyEmailChallenge(data.challengeId, "registration", data.code);
+        let payload;
+        try {
+          payload = JSON.parse(challenge.payload || "");
+        } catch {
+          throw new Fail("Заявка на регистрацию недействительна.", "invalid_challenge");
+        }
+
+        const login = cleanLogin(payload.login);
+        const passwordHash = payload.passwordHash;
+
+        if (!LOGIN_RE.test(login) || typeof passwordHash !== "string" || !passwordHash) {
+          throw new Fail("Заявка на регистрацию недействительна.", "invalid_challenge");
+        }
+
+        attempt(ws, login);
+
+        let result;
+        try {
+          result = sql(`INSERT INTO users
+            (login, password, created_at, email, email_verified_at)
+            VALUES (?, ?, ?, ?, ?)`)
+            .run(login, passwordHash, Date.now(), challenge.email, Date.now());
+        } catch (error) {
+          if (String(error.message).includes("UNIQUE constraint failed")) {
+            if (sql("SELECT 1 FROM users WHERE login = ?").get(login)) {
+              throw new Fail("Этот логин уже занят.", "login_taken");
+            }
+            throw new Fail("Этот email уже подтверждён в другом аккаунте.", "email_taken");
+          }
+          throw error;
+        }
+
+        return { login, token: openSession(ws, Number(result.lastInsertRowid)) };
+      }
+    }
+
+    if (data.type === "emailCodeResend" &&
+        ws.origin === "https://xm.avorerxml.ru" &&
+        ((challengeId) => {
+          if (typeof challengeId !== "string" || !/^[a-f0-9]{48}$/.test(challengeId)) return true;
+          const challenge = sql("SELECT purpose FROM email_challenges WHERE id = ?").get(challengeId);
+          return !challenge || challenge.purpose === "registration";
+        })(data.challengeId)) {
+      const challengeId = data.challengeId;
+      if (typeof challengeId !== "string" || !/^[a-f0-9]{48}$/.test(challengeId)) {
+        throw new Fail("Заявка не найдена или срок её действия истёк.", "invalid_challenge");
+      }
+
+      const previous = sql(
+        "SELECT * FROM email_challenges WHERE id = ? AND used_at IS NULL"
+      ).get(challengeId);
+
+      if (!previous || previous.purpose !== "registration" ||
+          previous.expires_at <= Date.now() ||
+          previous.attempts >= EMAIL_CODE_MAX_ATTEMPTS) {
+        throw new Fail("Заявка не найдена или срок её действия истёк.", "invalid_challenge");
+      }
+
+      let payload;
+      try {
+        payload = JSON.parse(previous.payload || "");
+      } catch {
+        throw new Fail("Заявка на регистрацию недействительна.", "invalid_challenge");
+      }
+
+      return await createEmailChallenge({
+        ws,
+        purpose: "registration",
+        email: previous.email,
+        userId: previous.user_id,
+        payload
+      });
+    }
+
+    if (data.type === "forgotPasswordStart") {
+      const email = normalizeEmail(data.email);
+      if (!validEmail(email)) {
+        throw new Fail("Укажи корректный адрес электронной почты.", "invalid_email");
+      }
+
+      return await startPasswordReset(ws, email);
+    }
+
+    if (data.type === "forgotPasswordReset") {
+      if (!validPassword(data.newPassword)) {
+        throw new Fail("Новый пароль должен содержать от " + PASSWORD_MIN + " до 128 символов.");
+      }
+
+      const pending = verifyEmailChallenge(
+        data.challengeId,
+        "password_reset",
+        data.code,
+        { consume: false }
+      );
+
+      if (!pending.user_id) {
+        throw new Fail("Неверный или просроченный код.", "invalid_code");
+      }
+
+      const user = sql(
+        "SELECT id FROM users WHERE id = ? AND lower(email) = ? AND email_verified_at IS NOT NULL"
+      ).get(pending.user_id, pending.email);
+
+      if (!user) {
+        throw new Fail("Неверный или просроченный код.", "invalid_code");
+      }
+
+      const passwordHash = await hashPassword(data.newPassword);
+      const challenge = verifyEmailChallenge(data.challengeId, "password_reset", data.code);
+      if (challenge.user_id !== user.id || challenge.email !== pending.email) {
+        throw new Fail("Неверный или просроченный код.", "invalid_code");
+      }
+
+      sql("UPDATE users SET password = ? WHERE id = ?").run(passwordHash, user.id);
+      sql("DELETE FROM sessions WHERE user_id = ?").run(user.id);
+
+      for (const client of wss.clients) {
+        if (client.userId === user.id) {
+          client.session = null;
+          client.userId = null;
+          push(client, { type: "kicked" });
+        }
+      }
+
+      markOfflineIfLast(user.id);
+      return {};
     }
 
     if (data.type === "login") {

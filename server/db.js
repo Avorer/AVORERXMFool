@@ -101,6 +101,42 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
   if (!userColumns.some(column => column.name === "last_seen")) {
     db.exec("ALTER TABLE users ADD COLUMN last_seen INTEGER");
   }
+  if (!userColumns.some(column => column.name === "email")) {
+    db.exec("ALTER TABLE users ADD COLUMN email TEXT");
+  }
+  if (!userColumns.some(column => column.name === "email_verified_at")) {
+    db.exec("ALTER TABLE users ADD COLUMN email_verified_at INTEGER");
+  }
+
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS users_verified_email_unique
+      ON users(email COLLATE NOCASE)
+      WHERE email IS NOT NULL AND email_verified_at IS NOT NULL;
+
+    CREATE TABLE IF NOT EXISTS email_challenges (
+      id TEXT PRIMARY KEY,
+      user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+      purpose TEXT NOT NULL CHECK (
+        purpose IN ('registration', 'email_change', 'password_reset', 'password_change')
+      ),
+      email TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      payload TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      send_count INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      resend_after INTEGER NOT NULL,
+      last_sent_at INTEGER NOT NULL,
+      used_at INTEGER
+    );
+
+    CREATE INDEX IF NOT EXISTS email_challenges_email_purpose
+      ON email_challenges(email, purpose, created_at);
+
+    CREATE INDEX IF NOT EXISTS email_challenges_expiry
+      ON email_challenges(expires_at);
+  `);
 
   return db;
 }

@@ -6,16 +6,22 @@ const { createServer } = require("./server");
 
 const ORIGIN = "https://xm.example";
 
-async function setup(t) {
+async function setup(t, sendEmailOverride = null) {
   const db = openDb(":memory:");
   for (const login of ["alice", "bob", "carol"]) {
     db.prepare("INSERT INTO users (login, password, created_at) VALUES (?, ?, ?)").run(login, await hashPassword("password-" + login), Date.now());
   }
-  const app = createServer({ db, allowedOrigins: [ORIGIN, "https://xm.avorerxml.ru"] });
+  const sentEmails = [];
+  const app = createServer({
+    db,
+    allowedOrigins: [ORIGIN, "https://xm.avorerxml.ru"],
+    emailCodeSecret: "test-only-email-code-secret",
+    sendEmail: sendEmailOverride || (async message => { sentEmails.push(message); })
+  });
   await new Promise(done => app.server.listen(0, "127.0.0.1", done));
   const url = "ws://127.0.0.1:" + app.server.address().port + "/ws";
   t.after(() => app.close());
-  return { db, url };
+  return { db, url, sentEmails };
 }
 
 function client(url, origin = ORIGIN, headers = {}) {
@@ -61,37 +67,338 @@ test("без входа ничего нельзя, регистрации нет
   for (const type of ["users", "send", "register", "constructor"]) assert.strictEqual((await c.req(type)).code, "auth");
 });
 
-test("регистрация через AVORERXML создаёт аккаунт и авторизует его", async t => {
-  const { url, db } = await setup(t);
+test("регистрация требует подтверждения email и затем авторизует пользователя", async t => {
+  const { url, db, sentEmails } = await setup(t);
   const c = await client(url, "https://xm.avorerxml.ru");
 
-  const registered = await c.req("register", {
+  const started = await c.req("registerStart", {
     login: "newuser",
-    password: "newuser-password"
+    password: "newuser-password",
+    email: "NewUser@Example.com"
+  });
+
+  assert.ok(started.ok, started.error);
+  assert.ok(started.challengeId);
+  assert.strictEqual(started.expiresIn, 600);
+  assert.strictEqual(started.resendAfter, 60);
+  assert.strictEqual(sentEmails.length, 1);
+  assert.strictEqual(sentEmails[0].to, "newuser@example.com");
+  assert.strictEqual(
+    db.prepare("SELECT COUNT(*) AS n FROM users WHERE login = ?").get("newuser").n,
+    0,
+    "До подтверждения email аккаунт не должен создаваться."
+  );
+
+  const codeMatch = sentEmails[0].text.match(/\b(\d{6})\b/);
+  assert.ok(codeMatch, "В тестовом письме должен быть шестизначный код.");
+
+  const registered = await c.req("registerVerify", {
+    challengeId: started.challengeId,
+    code: codeMatch[1]
   });
 
   assert.ok(registered.ok, registered.error);
   assert.ok(registered.token);
   assert.strictEqual(registered.login, "newuser");
-  assert.strictEqual(db.prepare("SELECT COUNT(*) AS n FROM users WHERE login = ?").get("newuser").n, 1);
+
+  const created = db.prepare(
+    "SELECT email, email_verified_at FROM users WHERE login = ?"
+  ).get("newuser");
+  assert.strictEqual(created.email, "newuser@example.com");
+  assert.ok(created.email_verified_at);
 
   const resumed = await c.req("resume", { token: registered.token });
   assert.ok(resumed.ok, resumed.error);
   assert.strictEqual(resumed.login, "newuser");
 
-  const duplicate = await c.req("register", {
+  const duplicate = await c.req("registerStart", {
     login: "newuser",
-    password: "another-password"
+    password: "another-password",
+    email: "another@example.com"
   });
   assert.ok(!duplicate.ok, "Повторная регистрация занятого логина должна отклоняться.");
+  assert.strictEqual(duplicate.code, "login_taken");
 
   const oldSite = await client(url, ORIGIN);
-  const forbidden = await oldSite.req("register", {
+  const forbidden = await oldSite.req("registerStart", {
     login: "oldsiteuser",
-    password: "oldsite-password"
+    password: "oldsite-password",
+    email: "oldsite@example.com"
   });
   assert.strictEqual(forbidden.code, "auth");
-  assert.strictEqual(db.prepare("SELECT COUNT(*) AS n FROM users WHERE login = ?").get("oldsiteuser").n, 0);
+  assert.strictEqual(
+    db.prepare("SELECT COUNT(*) AS n FROM users WHERE login = ?").get("oldsiteuser").n,
+    0
+  );
+});
+
+
+test("после пяти неверных кодов заявка блокируется", async t => {
+  const { url, sentEmails, db } = await setup(t);
+  const c = await client(url, "https://xm.avorerxml.ru");
+
+  const started = await c.req("registerStart", {
+    login: "lockeduser",
+    password: "lockeduser-password",
+    email: "locked@example.com"
+  });
+  assert.ok(started.ok, started.error);
+
+  const realCode = sentEmails[0].text.match(/\b(\d{6})\b/)[1];
+
+  for (let i = 0; i < 5; i++) {
+    const wrong = await c.req("registerVerify", {
+      challengeId: started.challengeId,
+      code: String((Number(realCode) + i + 1) % 1000000).padStart(6, "0")
+    });
+    assert.strictEqual(wrong.code, "invalid_code");
+  }
+
+  const correctAfterLimit = await c.req("registerVerify", {
+    challengeId: started.challengeId,
+    code: realCode
+  });
+  assert.strictEqual(correctAfterLimit.code, "invalid_code");
+  assert.strictEqual(
+    db.prepare("SELECT COUNT(*) AS n FROM users WHERE login = ?").get("lockeduser").n,
+    0
+  );
+});
+
+test("ошибка отправки письма удаляет заявку и не раскрывает данные провайдера", async t => {
+  const db = openDb(":memory:");
+  for (const login of ["alice", "bob", "carol"]) {
+    db.prepare("INSERT INTO users (login, password, created_at) VALUES (?, ?, ?)")
+      .run(login, await hashPassword("password-" + login), Date.now());
+  }
+
+  const app = createServer({
+    db,
+    allowedOrigins: [ORIGIN, "https://xm.avorerxml.ru"],
+    emailCodeSecret: "test-only-email-code-secret",
+    sendEmail: async () => {
+      throw new Error("RESEND_SECRET_INTERNAL_ERROR");
+    }
+  });
+
+  await new Promise(done => app.server.listen(0, "127.0.0.1", done));
+  const url = "ws://127.0.0.1:" + app.server.address().port + "/ws";
+  t.after(() => app.close());
+
+  const c = await client(url, "https://xm.avorerxml.ru");
+  const result = await c.req("registerStart", {
+    login: "mailfail",
+    password: "mailfail-password",
+    email: "mailfail@example.com"
+  });
+
+  assert.strictEqual(result.code, "email_send_failed");
+  assert.ok(!JSON.stringify(result).includes("RESEND_SECRET_INTERNAL_ERROR"));
+  assert.strictEqual(
+    db.prepare("SELECT COUNT(*) AS n FROM email_challenges WHERE email = ?")
+      .get("mailfail@example.com").n,
+    0
+  );
+  assert.strictEqual(
+    db.prepare("SELECT COUNT(*) AS n FROM users WHERE login = ?").get("mailfail").n,
+    0
+  );
+
+  await c.close();
+});
+
+test("повторная отправка кода соблюдает cooldown и отменяет старый код", async t => {
+  const { url, db, sentEmails } = await setup(t);
+  const c = await client(url, "https://xm.avorerxml.ru");
+
+  const started = await c.req("registerStart", {
+    login: "resenduser",
+    password: "resend-password",
+    email: "resend@example.com"
+  });
+  assert.ok(started.ok, started.error);
+
+  const tooSoon = await c.req("emailCodeResend", {
+    challengeId: started.challengeId
+  });
+  assert.ok(!tooSoon.ok);
+  assert.strictEqual(tooSoon.code, "cooldown");
+  assert.strictEqual(sentEmails.length, 1);
+
+  db.prepare("UPDATE email_challenges SET resend_after = 0 WHERE id = ?")
+    .run(started.challengeId);
+
+  const resent = await c.req("emailCodeResend", {
+    challengeId: started.challengeId
+  });
+  assert.ok(resent.ok, resent.error);
+  assert.ok(resent.challengeId);
+  assert.notStrictEqual(resent.challengeId, started.challengeId);
+  assert.strictEqual(sentEmails.length, 2);
+
+  const oldCode = sentEmails[0].text.match(/\b(\d{6})\b/)[1];
+  const newCode = sentEmails[1].text.match(/\b(\d{6})\b/)[1];
+
+  const oldAttempt = await c.req("registerVerify", {
+    challengeId: started.challengeId,
+    code: oldCode
+  });
+  assert.ok(!oldAttempt.ok, "Старый код после повторной отправки должен быть недействителен.");
+
+  const verified = await c.req("registerVerify", {
+    challengeId: resent.challengeId,
+    code: newCode
+  });
+  assert.ok(verified.ok, verified.error);
+  assert.strictEqual(verified.login, "resenduser");
+});
+
+test("восстановление пароля не ждёт завершения отправки письма", async t => {
+  let releaseSend;
+  let markSendStarted;
+  const sendStarted = new Promise(resolve => { markSendStarted = resolve; });
+  const sendBlocked = new Promise(resolve => { releaseSend = resolve; });
+  const { url, db } = await setup(t, async () => {
+    markSendStarted();
+    await sendBlocked;
+  });
+
+  db.prepare(
+    "UPDATE users SET email = ?, email_verified_at = ? WHERE login = ?"
+  ).run("alice@example.com", Date.now(), "alice");
+
+  const c = await client(url, "https://xm.avorerxml.ru");
+  const request = c.req("forgotPasswordStart", { email: "alice@example.com" });
+  const timeout = new Promise((_, reject) => {
+    setTimeout(() => reject(new Error("Сервер дождался отправки письма вместо немедленного ответа.")), 1500);
+  });
+  const started = await Promise.race([request, timeout]);
+
+  assert.ok(started.ok, started.error);
+  assert.ok(started.challengeId);
+  await sendStarted;
+  releaseSend();
+  await c.close();
+});
+
+test("восстановление пароля меняет пароль и отзывает все сессии", async t => {
+  const { url, db, sentEmails } = await setup(t);
+
+  db.prepare(
+    "UPDATE users SET email = ?, email_verified_at = ? WHERE login = ?"
+  ).run("alice@example.com", Date.now(), "alice");
+
+  const deviceOne = await signIn(url, "alice");
+  const deviceTwo = await signIn(url, "alice");
+  const resetClient = await client(url, "https://xm.avorerxml.ru");
+
+  assert.strictEqual(
+    db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE user_id = (SELECT id FROM users WHERE login = 'alice')").get().n,
+    2
+  );
+
+  const started = await resetClient.req("forgotPasswordStart", {
+    email: "ALICE@example.com"
+  });
+
+  assert.ok(started.ok, started.error);
+  assert.ok(started.challengeId);
+  assert.strictEqual(sentEmails.length, 1);
+  assert.strictEqual(sentEmails[0].to, "alice@example.com");
+
+  const code = sentEmails[0].text.match(/\b(\d{6})\b/)[1];
+
+  const wrongCode = await resetClient.req("forgotPasswordReset", {
+    challengeId: started.challengeId,
+    code: code === "000000" ? "000001" : "000000",
+    newPassword: "alice-new-password"
+  });
+  assert.ok(!wrongCode.ok);
+  assert.strictEqual(wrongCode.code, "invalid_code");
+
+  const reset = await resetClient.req("forgotPasswordReset", {
+    challengeId: started.challengeId,
+    code,
+    newPassword: "alice-new-password"
+  });
+
+  assert.ok(reset.ok, reset.error);
+  assert.strictEqual(
+    db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE user_id = (SELECT id FROM users WHERE login = 'alice')").get().n,
+    0
+  );
+
+  await pause();
+  assert.ok(deviceOne.events.some(event => event.type === "kicked"));
+  assert.ok(deviceTwo.events.some(event => event.type === "kicked"));
+
+  const oldLogin = await (await client(url)).req("login", {
+    login: "alice",
+    password: "password-alice"
+  });
+  assert.ok(!oldLogin.ok);
+
+  const newLogin = await (await client(url)).req("login", {
+    login: "alice",
+    password: "alice-new-password"
+  });
+  assert.ok(newLogin.ok, newLogin.error);
+
+  await deviceOne.close();
+  await deviceTwo.close();
+  await resetClient.close();
+});
+
+test("восстановление не раскрывает существование email", async t => {
+  const { url, db, sentEmails } = await setup(t);
+
+  db.prepare(
+    "UPDATE users SET email = ?, email_verified_at = ? WHERE login = ?"
+  ).run("alice@example.com", Date.now(), "alice");
+
+  const c = await client(url, "https://xm.avorerxml.ru");
+
+  const known = await c.req("forgotPasswordStart", {
+    email: "alice@example.com"
+  });
+  const unknown = await c.req("forgotPasswordStart", {
+    email: "nobody@example.com"
+  });
+
+  assert.ok(known.ok, known.error);
+  assert.ok(unknown.ok, unknown.error);
+  assert.deepStrictEqual(
+    Object.keys(unknown).filter(key => key !== "type" && key !== "rid" && key !== "ok").sort(),
+    Object.keys(known).filter(key => key !== "type" && key !== "rid" && key !== "ok").sort()
+  );
+  assert.strictEqual(known.expiresIn, unknown.expiresIn);
+  assert.strictEqual(known.resendAfter, unknown.resendAfter);
+  assert.ok(known.challengeId);
+  assert.ok(unknown.challengeId);
+  assert.notStrictEqual(known.challengeId, unknown.challengeId);
+  assert.strictEqual(sentEmails.length, 1);
+  assert.strictEqual(sentEmails[0].to, "alice@example.com");
+
+  const fakeReset = await c.req("forgotPasswordReset", {
+    challengeId: unknown.challengeId,
+    code: "000000",
+    newPassword: "attacker-password"
+  });
+  assert.ok(!fakeReset.ok);
+  assert.strictEqual(fakeReset.code, "invalid_code");
+
+  assert.ok(
+    await (async () => {
+      const row = db.prepare("SELECT password FROM users WHERE login = ?").get("alice");
+      const login = await (await client(url)).req("login", {
+        login: "alice",
+        password: "password-alice"
+      });
+      return login.ok && row.password;
+    })()
+  );
+
+  await c.close();
 });
 
 test("подбор пароля ограничен даже параллельными соединениями", async t => {
@@ -310,6 +617,222 @@ test("группы: создание, приглашение, участники
   assert.strictEqual((await b.req("send", { chatId: chat.id, text: "ещё" })).code, "no_chat");
   assert.ok((await a.req("leave", { chatId: chat.id })).deleted);
   assert.strictEqual(db.prepare("SELECT COUNT(*) AS n FROM messages").get().n, 0);
+});
+
+test("привязка и подтверждение email у существующего аккаунта", async t => {
+  const { url, db, sentEmails } = await setup(t);
+  const alice = await signIn(url, "alice");
+  const bob = await signIn(url, "bob");
+
+  const before = await alice.req("whoami");
+  assert.ok(before.ok, before.error);
+  assert.strictEqual(before.email, null);
+  assert.strictEqual(before.emailVerified, false);
+
+  const wrongPassword = await alice.req("emailChangeStart", {
+    email: "Alice@Example.com",
+    password: "wrong-password"
+  });
+  assert.ok(!wrongPassword.ok);
+  assert.strictEqual(sentEmails.length, 0);
+
+  const started = await alice.req("emailChangeStart", {
+    email: "Alice@Example.com",
+    password: "password-alice"
+  });
+  assert.ok(started.ok, started.error);
+  assert.ok(started.challengeId);
+  assert.strictEqual(sentEmails.length, 1);
+  assert.strictEqual(sentEmails[0].to, "alice@example.com");
+
+  let account = db.prepare(
+    "SELECT email, email_verified_at FROM users WHERE login = 'alice'"
+  ).get();
+  assert.strictEqual(account.email, null);
+  assert.strictEqual(account.email_verified_at, null);
+
+  const code = sentEmails[0].text.match(/\b(\d{6})\b/)[1];
+
+  const wrongCode = await alice.req("emailChangeVerify", {
+    challengeId: started.challengeId,
+    code: "000000"
+  });
+  assert.ok(!wrongCode.ok);
+
+  account = db.prepare(
+    "SELECT email, email_verified_at FROM users WHERE login = 'alice'"
+  ).get();
+  assert.strictEqual(account.email, null);
+  assert.strictEqual(account.email_verified_at, null);
+
+  const verified = await alice.req("emailChangeVerify", {
+    challengeId: started.challengeId,
+    code
+  });
+  assert.ok(verified.ok, verified.error);
+  assert.strictEqual(verified.email, "alice@example.com");
+  assert.strictEqual(verified.emailVerified, true);
+
+  account = db.prepare(
+    "SELECT email, email_verified_at FROM users WHERE login = 'alice'"
+  ).get();
+  assert.strictEqual(account.email, "alice@example.com");
+  assert.ok(account.email_verified_at);
+
+  const after = await alice.req("whoami");
+  assert.strictEqual(after.email, "alice@example.com");
+  assert.strictEqual(after.emailVerified, true);
+
+  const duplicate = await bob.req("emailChangeStart", {
+    email: "ALICE@example.com",
+    password: "password-bob"
+  });
+  assert.ok(!duplicate.ok);
+  assert.strictEqual(duplicate.code, "email_taken");
+  assert.strictEqual(sentEmails.length, 1);
+});
+
+test("смена пароля через подтверждённый email отзывает остальные сеансы", async t => {
+  const { url, db, sentEmails } = await setup(t);
+
+  db.prepare(
+    "UPDATE users SET email = ?, email_verified_at = ? WHERE login = ?"
+  ).run("alice@example.com", Date.now(), "alice");
+
+  const alice = await signIn(url, "alice");
+  const other = await signIn(url, "alice");
+  const bob = await signIn(url, "bob");
+
+  const unavailable = await bob.req("passwordChangeStart", {
+    password: "password-bob"
+  });
+  assert.ok(!unavailable.ok);
+  assert.strictEqual(unavailable.code, "email_required");
+  assert.strictEqual(sentEmails.length, 0);
+
+  const started = await alice.req("passwordChangeStart", {
+    password: "password-alice"
+  });
+  assert.ok(started.ok, started.error);
+  assert.ok(started.challengeId);
+  assert.strictEqual(sentEmails.length, 1);
+  assert.strictEqual(sentEmails[0].to, "alice@example.com");
+
+  const code = sentEmails[0].text.match(/\b(\d{6})\b/)[1];
+
+  const wrongCode = await alice.req("passwordChangeVerify", {
+    challengeId: started.challengeId,
+    code: "000000",
+    newPassword: "alice-new-password"
+  });
+  assert.ok(!wrongCode.ok);
+
+  const verified = await alice.req("passwordChangeVerify", {
+    challengeId: started.challengeId,
+    code,
+    newPassword: "alice-new-password"
+  });
+  assert.ok(verified.ok, verified.error);
+
+  assert.ok((await alice.req("whoami")).ok, "Текущий сеанс должен сохраниться.");
+  assert.strictEqual((await other.req("whoami")).code, "auth");
+
+  const oldPassword = await client(url);
+  const oldLogin = await oldPassword.req("login", {
+    login: "alice",
+    password: "password-alice"
+  });
+  assert.ok(!oldLogin.ok, "Старый пароль больше не должен подходить.");
+
+  const newPassword = await client(url);
+  const newLogin = await newPassword.req("login", {
+    login: "alice",
+    password: "alice-new-password"
+  });
+  assert.ok(newLogin.ok, newLogin.error);
+});
+
+test("повторная отправка кодов email и пароля отменяет предыдущие коды", async t => {
+  const { url, db, sentEmails } = await setup(t);
+  const alice = await signIn(url, "alice");
+
+  const emailStart = await alice.req("emailChangeStart", {
+    email: "alice@example.com",
+    password: "password-alice"
+  });
+  assert.ok(emailStart.ok, emailStart.error);
+
+  const anonymous = await client(url, "https://xm.avorerxml.ru");
+  const anonymousResend = await anonymous.req("emailCodeResend", {
+    challengeId: emailStart.challengeId
+  });
+  assert.strictEqual(anonymousResend.code, "auth");
+
+  const earlyEmailResend = await alice.req("emailCodeResend", {
+    challengeId: emailStart.challengeId
+  });
+  assert.strictEqual(earlyEmailResend.code, "cooldown");
+  assert.strictEqual(sentEmails.length, 1);
+
+  db.prepare("UPDATE email_challenges SET resend_after = 0 WHERE id = ?")
+    .run(emailStart.challengeId);
+
+  const emailResent = await alice.req("emailCodeResend", {
+    challengeId: emailStart.challengeId
+  });
+  assert.ok(emailResent.ok, emailResent.error);
+  assert.notStrictEqual(emailResent.challengeId, emailStart.challengeId);
+  assert.strictEqual(sentEmails.length, 2);
+
+  const oldEmailCode = sentEmails[0].text.match(/\b(\d{6})\b/)[1];
+  const newEmailCode = sentEmails[1].text.match(/\b(\d{6})\b/)[1];
+
+  const oldEmailAttempt = await alice.req("emailChangeVerify", {
+    challengeId: emailStart.challengeId,
+    code: oldEmailCode
+  });
+  assert.strictEqual(oldEmailAttempt.code, "invalid_challenge");
+
+  const emailVerified = await alice.req("emailChangeVerify", {
+    challengeId: emailResent.challengeId,
+    code: newEmailCode
+  });
+  assert.ok(emailVerified.ok, emailVerified.error);
+  assert.strictEqual(emailVerified.email, "alice@example.com");
+
+  const passwordStart = await alice.req("passwordChangeStart", {
+    password: "password-alice"
+  });
+  assert.ok(passwordStart.ok, passwordStart.error);
+
+  db.prepare("UPDATE email_challenges SET resend_after = 0 WHERE id = ?")
+    .run(passwordStart.challengeId);
+
+  const passwordResent = await alice.req("emailCodeResend", {
+    challengeId: passwordStart.challengeId
+  });
+  assert.ok(passwordResent.ok, passwordResent.error);
+  assert.notStrictEqual(passwordResent.challengeId, passwordStart.challengeId);
+  assert.strictEqual(sentEmails.length, 4);
+
+  const oldPasswordCode = sentEmails[2].text.match(/\b(\d{6})\b/)[1];
+  const newPasswordCode = sentEmails[3].text.match(/\b(\d{6})\b/)[1];
+
+  const oldPasswordAttempt = await alice.req("passwordChangeVerify", {
+    challengeId: passwordStart.challengeId,
+    code: oldPasswordCode,
+    newPassword: "alice-another-password"
+  });
+  assert.strictEqual(oldPasswordAttempt.code, "invalid_challenge");
+
+  const passwordVerified = await alice.req("passwordChangeVerify", {
+    challengeId: passwordResent.challengeId,
+    code: newPasswordCode,
+    newPassword: "alice-another-password"
+  });
+  assert.ok(passwordVerified.ok, passwordVerified.error);
+
+  await anonymous.close();
 });
 
 test("смена логина и пароля, выход отзывает сеанс", async t => {

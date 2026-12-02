@@ -85,6 +85,12 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
     CREATE INDEX IF NOT EXISTS group_invites_chat
       ON group_invites (chat_id, created_at);
 
+    CREATE TABLE IF NOT EXISTS profile_links (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      token TEXT NOT NULL UNIQUE,
+      created_at INTEGER NOT NULL
+    );
+
     INSERT OR IGNORE INTO chat_reads (chat_id, user_id, last_read_message_id)
     SELECT m.chat_id, m.user_id,
       COALESCE((SELECT MAX(msg.id) FROM messages msg WHERE msg.chat_id = m.chat_id), 0)

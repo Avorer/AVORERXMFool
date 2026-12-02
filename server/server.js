@@ -248,6 +248,19 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
     return invite;
   }
 
+  function getProfile(token) {
+    if (typeof token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(token))
+      throw new Fail("Недействительная ссылка профиля.", "profile_invalid");
+
+    const profile = sql(`SELECT u.id, u.login
+      FROM profile_links p
+      JOIN users u ON u.id = p.user_id
+      WHERE p.token = ?`).get(token);
+
+    if (!profile) throw new Fail("Ссылка профиля не найдена.", "profile_invalid");
+    return profile;
+  }
+
   function checkInviteActive(invite) {
     if (invite.revoked_at) throw new Fail("Ссылка-приглашение отозвана.", "invite_revoked");
     if (invite.expires_at !== null && invite.expires_at <= Date.now())
@@ -258,6 +271,27 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
 
   /* ---------- запросы вошедшего пользователя ---------- */
   const ACTIONS = {
+    profileLink(ws, me) {
+      let profile = sql("SELECT token FROM profile_links WHERE user_id = ?").get(me.id);
+
+      if (!profile) {
+        for (let i = 0; i < 5 && !profile; i++) {
+          const token = crypto.randomBytes(32).toString("base64url");
+          sql("INSERT OR IGNORE INTO profile_links (user_id, token, created_at) VALUES (?, ?, ?)")
+            .run(me.id, token, Date.now());
+          profile = sql("SELECT token FROM profile_links WHERE user_id = ?").get(me.id);
+        }
+      }
+
+      if (!profile) throw new Fail("Не удалось создать ссылку профиля.");
+      return { url: "https://xm.avorerxml.ru/?profile=" + profile.token };
+    },
+
+    openProfile(ws, me, data) {
+      const profile = getProfile(data.token);
+      return ACTIONS.openDm(ws, me, { login: profile.login });
+    },
+
     logout(ws, me) {
       sql("DELETE FROM sessions WHERE token_hash = ?").run(ws.session);
       ws.session = null;
@@ -389,7 +423,7 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
         .run(chat.id, sha(token), me.id, now, expiresAt, limit);
 
       return {
-        url: "https://xml.mazafakers.ru/?invite=" + token,
+        url: "https://xm.avorerxml.ru/?invite=" + token,
         createdAt: now,
         expiresAt,
         maxUses: limit,
@@ -576,7 +610,7 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
   }
 
   async function handle(ws, data) {
-    if (data.type === "register" && ws.origin === "https://xml.mazafakers.ru") {
+    if (data.type === "register" && ws.origin === "https://xm.avorerxml.ru") {
       const login = cleanLogin(data.login);
       const password = typeof data.password === "string" ? data.password : "";
 
@@ -647,6 +681,11 @@ function createServer({ db = openDb(), allowedOrigins = [] } = {}) {
 
       return { login: user.login };
     }
+    if (data.type === "checkProfile") {
+      const profile = getProfile(data.token);
+      return { profile: { login: profile.login } };
+    }
+
     const me = sessionUser(ws);
     if (!me) throw new Fail("Нужно войти.", "auth");
     if (!Object.hasOwn(ACTIONS, data.type)) throw new Fail("Неизвестный запрос.");

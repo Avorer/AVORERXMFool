@@ -11,7 +11,7 @@ async function setup(t) {
   for (const login of ["alice", "bob", "carol"]) {
     db.prepare("INSERT INTO users (login, password, created_at) VALUES (?, ?, ?)").run(login, await hashPassword("password-" + login), Date.now());
   }
-  const app = createServer({ db, allowedOrigins: [ORIGIN, "https://xml.mazafakers.ru"] });
+  const app = createServer({ db, allowedOrigins: [ORIGIN, "https://xm.avorerxml.ru"] });
   await new Promise(done => app.server.listen(0, "127.0.0.1", done));
   const url = "ws://127.0.0.1:" + app.server.address().port + "/ws";
   t.after(() => app.close());
@@ -63,7 +63,7 @@ test("без входа ничего нельзя, регистрации нет
 
 test("регистрация через AVORERXML создаёт аккаунт и авторизует его", async t => {
   const { url, db } = await setup(t);
-  const c = await client(url, "https://xml.mazafakers.ru");
+  const c = await client(url, "https://xm.avorerxml.ru");
 
   const registered = await c.req("register", {
     login: "newuser",
@@ -341,7 +341,7 @@ test("ссылки-приглашения: создание, просмотр, �
 
   const created = await a.req("createInvite", { chatId: chat.id });
   assert.ok(created.ok, created.error);
-  assert.match(created.url, /^https:\/\/xml\.mazafakers\.ru\/\?invite=[A-Za-z0-9_-]{43}$/);
+  assert.match(created.url, /^https:\/\/xm\.avorerxml\.ru\/\?invite=[A-Za-z0-9_-]{43}$/);
 
   const token = new URL(created.url).searchParams.get("invite");
 
@@ -494,4 +494,40 @@ test("присутствие: несколько устройств, lastSeen и
   assert.strictEqual(offlineEvent.lastSeen, offline.lastSeen);
 
   await observer.close();
+});
+
+test("постоянная ссылка профиля: проверка без входа и открытие личного чата", async t => {
+  const { url } = await setup(t);
+  const anonymous = await client(url);
+  const alice = await signIn(url, "alice");
+  const bob = await signIn(url, "bob");
+
+  const firstLink = await alice.req("profileLink");
+  assert.ok(firstLink.ok, firstLink.error);
+  assert.ok(firstLink.url);
+
+  const profileToken = new URL(firstLink.url).searchParams.get("profile");
+  assert.match(profileToken, /^[A-Za-z0-9_-]{43}$/);
+
+  const secondLink = await alice.req("profileLink");
+  assert.strictEqual(secondLink.url, firstLink.url);
+
+  const preview = await anonymous.req("checkProfile", { token: profileToken });
+  assert.ok(preview.ok, preview.error);
+  assert.strictEqual(preview.profile.login, "alice");
+
+  const opened = await bob.req("openProfile", { token: profileToken });
+  assert.ok(opened.ok, opened.error);
+  assert.strictEqual(opened.chat.name, "alice");
+
+  const reopened = await bob.req("openProfile", { token: profileToken });
+  assert.ok(reopened.ok, reopened.error);
+  assert.strictEqual(reopened.chat.id, opened.chat.id);
+
+  const self = await alice.req("openProfile", { token: profileToken });
+  assert.strictEqual(self.ok, false);
+
+  assert.strictEqual((await anonymous.req("profileLink")).code, "auth");
+  assert.strictEqual((await anonymous.req("openProfile", { token: profileToken })).code, "auth");
+  assert.strictEqual((await anonymous.req("checkProfile", { token: "invalid" })).code, "profile_invalid");
 });

@@ -2,5 +2,5 @@
    Начинается с wss:// и заканчивается на /ws.
    Когда сайт открыт с localhost, адрес берётся автоматически. */
 window.XM = {
-  server: "wss://xm-api.mazafakers.ru/ws"
+  server: "wss://xm-api.avorerxml.ru/ws"
 };

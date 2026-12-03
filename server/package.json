@@ -2,11 +2,16 @@
   "name": "avorerxm-server",
   "version": "1.0.0",
   "private": true,
-  "engines": { "node": ">=22.13" },
+  "engines": {
+    "node": ">=22.13"
+  },
   "scripts": {
     "start": "node --no-warnings=ExperimentalWarning server.js",
     "user": "node --no-warnings=ExperimentalWarning admin.js",
     "test": "node --test"
   },
-  "dependencies": { "ws": "^8.18.0" }
+  "dependencies": {
+    "web-push": "^4.0.0",
+    "ws": "^8.18.0"
+  }
 }

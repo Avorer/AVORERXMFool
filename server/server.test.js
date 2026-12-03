@@ -3,10 +3,16 @@ const assert = require("node:assert");
 const WebSocket = require("ws");
 const { openDb, hashPassword } = require("./db");
 const { createServer } = require("./server");
+const webPush = require("web-push");
+const testVapidKeys = webPush.generateVAPIDKeys();
+const testPushKeys = {
+  p256dh: Buffer.alloc(65, 1).toString("base64url"),
+  auth: Buffer.alloc(16, 2).toString("base64url")
+};
 
 const ORIGIN = "https://xm.example";
 
-async function setup(t, sendEmailOverride = null) {
+async function setup(t, sendEmailOverride = null, pushOptions = {}) {
   const db = openDb(":memory:");
   for (const login of ["alice", "bob", "carol"]) {
     db.prepare("INSERT INTO users (login, password, created_at) VALUES (?, ?, ?)").run(login, await hashPassword("password-" + login), Date.now());
@@ -16,7 +22,8 @@ async function setup(t, sendEmailOverride = null) {
     db,
     allowedOrigins: [ORIGIN, "https://xm.avorerxml.ru"],
     emailCodeSecret: "test-only-email-code-secret",
-    sendEmail: sendEmailOverride || (async message => { sentEmails.push(message); })
+    sendEmail: sendEmailOverride || (async message => { sentEmails.push(message); }),
+    pushOptions
   });
   await new Promise(done => app.server.listen(0, "127.0.0.1", done));
   const url = "ws://127.0.0.1:" + app.server.address().port + "/ws";
@@ -406,6 +413,197 @@ test("подбор пароля ограничен даже параллельн
   const clients = await Promise.all(Array.from({ length: 12 }, () => client(url)));
   const replies = await Promise.all(clients.map(c => c.req("login", { login: "alice", password: "wrong-password" })));
   assert.strictEqual(replies.filter(r => r.error === "Неверный логин или пароль.").length, 5);
+});
+
+
+test("Push-команды требуют входа и конфигурация без VAPID отключена", async t => {
+  const { url } = await setup(t);
+  const anonymous = await client(url);
+  const alice = await signIn(url, "alice");
+
+  assert.strictEqual((await anonymous.req("pushConfig")).code, "auth");
+  assert.strictEqual((await anonymous.req("pushSubscribe", {
+    subscription: {}
+  })).code, "auth");
+
+  const config = await alice.req("pushConfig");
+  assert.ok(config.ok, config.error);
+  assert.strictEqual(config.enabled, false);
+  assert.strictEqual(config.publicKey, null);
+});
+
+test("Push-подписки: владелец, проверка данных, лимит и удаление", async t => {
+  const { url, db } = await setup(t, null, {
+    publicKey: testVapidKeys.publicKey,
+    privateKey: testVapidKeys.privateKey,
+    sendPush: async () => {}
+  });
+  const alice = await signIn(url, "alice");
+  const bob = await signIn(url, "bob");
+
+  const makeSubscription = endpoint => ({
+    endpoint,
+    keys: testPushKeys
+  });
+
+  const firstEndpoint = "https://fcm.googleapis.com/fcm/send/device-0";
+  const first = await bob.req("pushSubscribe", {
+    subscription: makeSubscription(firstEndpoint)
+  });
+  assert.ok(first.ok, first.error);
+  assert.strictEqual(first.subscribed, true);
+
+  const config = await bob.req("pushConfig");
+  assert.strictEqual(config.enabled, true);
+  assert.strictEqual(config.publicKey, testVapidKeys.publicKey);
+
+  const foreign = await alice.req("pushSubscribe", {
+    subscription: makeSubscription(firstEndpoint)
+  });
+  assert.strictEqual(foreign.ok, false);
+
+  const invalid = await bob.req("pushSubscribe", {
+    subscription: {
+      endpoint: "http://127.0.0.1/private",
+      keys: testPushKeys
+    }
+  });
+  assert.strictEqual(invalid.ok, false);
+
+  for (let i = 1; i < 10; i++) {
+    const result = await bob.req("pushSubscribe", {
+      subscription: makeSubscription(
+        `https://fcm.googleapis.com/fcm/send/device-${i}`
+      )
+    });
+    assert.ok(result.ok, result.error);
+  }
+
+  const overLimit = await bob.req("pushSubscribe", {
+    subscription: makeSubscription(
+      "https://fcm.googleapis.com/fcm/send/device-10"
+    )
+  });
+  assert.strictEqual(overLimit.ok, false);
+  assert.match(overLimit.error, /лимит/i);
+
+  const wrongOwner = await alice.req("pushUnsubscribe", {
+    endpoint: firstEndpoint
+  });
+  assert.ok(wrongOwner.ok, wrongOwner.error);
+  assert.strictEqual(wrongOwner.unsubscribed, false);
+
+  assert.strictEqual(
+    db.prepare("SELECT COUNT(*) AS n FROM push_subscriptions WHERE user_id = (SELECT id FROM users WHERE login = 'bob')").get().n,
+    10
+  );
+
+  const removed = await bob.req("pushUnsubscribe", {
+    endpoint: firstEndpoint
+  });
+  assert.ok(removed.ok, removed.error);
+  assert.strictEqual(removed.unsubscribed, true);
+});
+
+test("Push отправляется только получателю и не содержит текст сообщения", async t => {
+  const deliveries = [];
+  const { url } = await setup(t, null, {
+    publicKey: testVapidKeys.publicKey,
+    privateKey: testVapidKeys.privateKey,
+    sendPush: async (subscription, payload) => {
+      deliveries.push({
+        endpoint: subscription.endpoint,
+        payload: JSON.parse(payload)
+      });
+    }
+  });
+
+  const alice = await signIn(url, "alice");
+  const bob = await signIn(url, "bob");
+  const carol = await signIn(url, "carol");
+
+  for (const [user, endpoint] of [
+    [alice, "https://fcm.googleapis.com/fcm/send/alice"],
+    [bob, "https://fcm.googleapis.com/fcm/send/bob"],
+    [carol, "https://fcm.googleapis.com/fcm/send/carol"]
+  ]) {
+    const result = await user.req("pushSubscribe", {
+      subscription: {
+        endpoint,
+        keys: testPushKeys
+      }
+    });
+    assert.ok(result.ok, result.error);
+  }
+
+  const dm = await alice.req("openDm", { login: "bob" });
+  const sent = await alice.req("send", {
+    chatId: dm.chat.id,
+    text: "СЕКРЕТНЫЙ ТЕКСТ СООБЩЕНИЯ"
+  });
+  assert.ok(sent.ok, sent.error);
+
+  await pause();
+
+  assert.strictEqual(deliveries.length, 1);
+  assert.strictEqual(
+    deliveries[0].endpoint,
+    "https://fcm.googleapis.com/fcm/send/bob"
+  );
+  assert.deepStrictEqual(deliveries[0].payload, {
+    type: "message",
+    chatId: dm.chat.id,
+    senderName: "alice"
+  });
+  assert.ok(!JSON.stringify(deliveries).includes("СЕКРЕТНЫЙ ТЕКСТ"));
+
+  assert.ok(bob.events.some(event =>
+    event.type === "message" &&
+    event.message.text === "СЕКРЕТНЫЙ ТЕКСТ СООБЩЕНИЯ"
+  ));
+  assert.strictEqual(
+    carol.events.filter(event => event.type === "message").length,
+    0
+  );
+});
+
+test("устаревшая Push-подписка удаляется после ответа 410", async t => {
+  const { url, db } = await setup(t, null, {
+    publicKey: testVapidKeys.publicKey,
+    privateKey: testVapidKeys.privateKey,
+    sendPush: async () => {
+      const error = new Error("Gone");
+      error.statusCode = 410;
+      throw error;
+    }
+  });
+
+  const alice = await signIn(url, "alice");
+  const bob = await signIn(url, "bob");
+  const subscription = {
+    endpoint: "https://fcm.googleapis.com/fcm/send/expired",
+    keys: testPushKeys
+  };
+
+  const registered = await bob.req("pushSubscribe", { subscription });
+  assert.ok(registered.ok, registered.error);
+
+  const dm = await alice.req("openDm", { login: "bob" });
+  const sent = await alice.req("send", {
+    chatId: dm.chat.id,
+    text: "Обычная доставка"
+  });
+  assert.ok(sent.ok, sent.error);
+
+  await pause();
+
+  assert.strictEqual(
+    db.prepare("SELECT COUNT(*) AS n FROM push_subscriptions").get().n,
+    0
+  );
+  assert.ok(bob.events.some(event =>
+    event.type === "message" && event.message.text === "Обычная доставка"
+  ));
 });
 
 test("диалог, реальное время, история, чужие чаты закрыты", async t => {

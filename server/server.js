@@ -6,6 +6,7 @@ const crypto = require("node:crypto");
 const { WebSocketServer } = require("ws");
 const { openDb, hashPassword, checkPassword, cleanLogin, validPassword, LOGIN_RE, PASSWORD_MIN } = require("./db");
 const { sendEmail: sendEmailViaResend } = require("./email");
+const { createPushService } = require("./push");
 
 const SESSION_MS = 30 * 24 * 3600 * 1000;
 const PAGE = 50;
@@ -24,8 +25,9 @@ function loadConfig() {
   return JSON.parse(fs.readFileSync(fs.existsSync(file) ? file : fallback, "utf8"));
 }
 
-function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmailViaResend, emailCodeSecret = process.env.EMAIL_CODE_SECRET || "" } = {}) {
+function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmailViaResend, emailCodeSecret = process.env.EMAIL_CODE_SECRET || "", pushOptions = {} } = {}) {
   const sql = text => db.prepare(text);
+  const pushService = createPushService(db, pushOptions);
   const sha = value => crypto.createHash("sha256").update(value).digest("hex");
   const dummyHash = hashPassword(crypto.randomBytes(16).toString("hex")); // чтобы по времени ответа нельзя было угадать логин
   const fails = new Map();
@@ -496,6 +498,29 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
 
   /* ---------- запросы вошедшего пользователя ---------- */
   const ACTIONS = {
+    pushConfig() {
+      return {
+        enabled: pushService.enabled,
+        publicKey: pushService.publicKey
+      };
+    },
+
+    pushSubscribe(ws, me, data) {
+      try {
+        return pushService.subscribe(me.id, data);
+      } catch (error) {
+        throw new Fail(error.message);
+      }
+    },
+
+    pushUnsubscribe(ws, me, data) {
+      try {
+        return pushService.unsubscribe(me.id, data);
+      } catch (error) {
+        throw new Fail(error.message);
+      }
+    },
+
     profileLink(ws, me) {
       let profile = sql("SELECT token FROM profile_links WHERE user_id = ?").get(me.id);
 
@@ -799,10 +824,20 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       ws.sent.push(Date.now());
       const id = sql("INSERT INTO messages (chat_id, sender_id, text, created_at) VALUES (?, ?, ?, ?)").run(chat.id, me.id, text, Date.now()).lastInsertRowid;
       const message = withReadReceipts(sql(MESSAGE + " WHERE m.id = ?").get(id));
+      const recipients = memberIds(chat.id).filter(userId => userId !== me.id);
+
       for (const userId of memberIds(chat.id)) {
         // для диалога у каждой стороны своё название — имя собеседника
         sendToUsers([userId], { type: "message", message, chat: describe({ id: userId }, chat) }, ws);
       }
+
+      // Push не содержит текст сообщения и не задерживает WebSocket-доставку.
+      pushService.notify(recipients, {
+        type: "message",
+        chatId: chat.id,
+        senderName: me.login
+      });
+
       return { message };
     },
 

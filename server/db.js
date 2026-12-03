@@ -91,6 +91,18 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
       created_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      endpoint TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      p256dh TEXT NOT NULL,
+      auth TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS push_subscriptions_user
+      ON push_subscriptions (user_id);
+
     INSERT OR IGNORE INTO chat_reads (chat_id, user_id, last_read_message_id)
     SELECT m.chat_id, m.user_id,
       COALESCE((SELECT MAX(msg.id) FROM messages msg WHERE msg.chat_id = m.chat_id), 0)

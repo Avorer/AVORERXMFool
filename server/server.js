@@ -814,6 +814,39 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       return { deleted: true, chatId: chat.id };
     },
 
+    deleteMessage(ws, me, data) {
+      const chat = myChat(me, data.chatId);
+      const messageId = data.messageId;
+
+      if (!Number.isSafeInteger(messageId) || messageId < 1) {
+        throw new Fail("Некорректный ID сообщения.");
+      }
+
+      const message = sql(
+        "SELECT id, sender_id FROM messages WHERE id = ? AND chat_id = ?"
+      ).get(messageId, chat.id);
+
+      if (!message) throw new Fail("Сообщение не найдено.", "message_not_found");
+      if (message.sender_id !== me.id) {
+        throw new Fail("Можно удалять только свои сообщения.", "not_message_owner");
+      }
+
+      const deleted = sql(
+        "DELETE FROM messages WHERE id = ? AND chat_id = ? AND sender_id = ?"
+      ).run(messageId, chat.id, me.id);
+
+      if (!deleted.changes) throw new Fail("Сообщение уже удалено.", "message_not_found");
+
+      // Событие получают все активные соединения участников, включая другие вкладки автора.
+      sendToUsers(memberIds(chat.id), {
+        type: "message_deleted",
+        chatId: chat.id,
+        messageId
+      });
+
+      return { deleted: true, chatId: chat.id, messageId };
+    },
+
     send(ws, me, data) {
       const chat = myChat(me, data.chatId);
       const text = typeof data.text === "string" ? data.text.trim() : "";

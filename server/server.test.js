@@ -1554,7 +1554,7 @@ test("CLI публикует новость в Инфо канал через т
       path.join(__dirname, "admin.js"), "add", "cliuser"
     ], {
       cwd: __dirname,
-      input: "cliuser-password\\ncliuser-password\\n",
+      input: "cliuser-password\ncliuser-password\n",
       encoding: "utf8",
       env: { ...process.env, XM_DB: database }
     });

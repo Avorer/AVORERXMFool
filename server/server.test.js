@@ -1,7 +1,11 @@
 const test = require("node:test");
 const assert = require("node:assert");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { spawnSync } = require("node:child_process");
 const WebSocket = require("ws");
-const { openDb, hashPassword } = require("./db");
+const { openDb, ensureSystemChats, hashPassword } = require("./db");
 const { createServer } = require("./server");
 const webPush = require("web-push");
 const testVapidKeys = webPush.generateVAPIDKeys();
@@ -107,6 +111,14 @@ test("регистрация требует подтверждения email и 
   assert.ok(registered.ok, registered.error);
   assert.ok(registered.token);
   assert.strictEqual(registered.login, "newuser");
+  assert.strictEqual(
+    db.prepare(`SELECT COUNT(*) AS n FROM members m
+      JOIN system_chats sc ON sc.chat_id = m.chat_id
+      WHERE m.user_id = (SELECT id FROM users WHERE login = ?) AND sc.kind = 'favorites'`)
+      .get("newuser").n,
+    1,
+    "Новый аккаунт должен получить собственные Избранные."
+  );
 
   const created = db.prepare(
     "SELECT email, email_verified_at FROM users WHERE login = ?"
@@ -625,18 +637,20 @@ test("список личных диалогов содержит только �
   const { url } = await setup(t);
   const a = await signIn(url, "alice"), b = await signIn(url, "bob"), c = await signIn(url, "carol");
 
-  assert.deepStrictEqual((await a.req("dialogs")).dialogs, []);
-  assert.deepStrictEqual((await b.req("dialogs")).dialogs, []);
+  const initialDialogs = (await a.req("dialogs")).dialogs;
+  assert.deepStrictEqual(initialDialogs.map(d => d.type), ["info", "favorites"]);
+  assert.deepStrictEqual((await b.req("dialogs")).dialogs.map(d => d.type), ["info", "favorites"]);
 
   const dm = await a.req("openDm", { login: "bob" });
   const aDialogs = (await a.req("dialogs")).dialogs;
   const bDialogs = (await b.req("dialogs")).dialogs;
   const cDialogs = (await c.req("dialogs")).dialogs;
 
-  assert.deepStrictEqual(aDialogs.map(d => d.name), ["bob"]);
-  assert.deepStrictEqual(bDialogs.map(d => d.name), ["alice"]);
-  assert.deepStrictEqual(cDialogs, []);
-  assert.strictEqual(aDialogs[0].id, dm.chat.id);
+  assert.deepStrictEqual(aDialogs.filter(d => d.type === "dm").map(d => d.name), ["bob"]);
+  assert.deepStrictEqual(bDialogs.filter(d => d.type === "dm").map(d => d.name), ["alice"]);
+  assert.deepStrictEqual(cDialogs.map(d => d.type), ["info", "favorites"]);
+  assert.strictEqual(aDialogs.find(d => d.type === "dm").id, dm.chat.id);
+  assert.deepStrictEqual((await a.req("groups")).groups, []);
 });
 
 test("непрочитанные сообщения считаются отдельно и сбрасываются при открытии", async t => {
@@ -649,12 +663,12 @@ test("непрочитанные сообщения считаются отде�
   await pause();
 
   let bDialogs = (await b.req("dialogs")).dialogs;
-  assert.strictEqual(bDialogs[0].unread, 1);
-  assert.strictEqual((await a.req("dialogs")).dialogs[0].unread, 0);
+  assert.strictEqual(bDialogs.find(d => d.type === "dm").unread, 1);
+  assert.strictEqual((await a.req("dialogs")).dialogs.find(d => d.type === "dm").unread, 0);
 
   const openedDm = await b.req("openDm", { login: "alice" });
   assert.strictEqual(openedDm.messages.length, 1);
-  assert.strictEqual((await b.req("dialogs")).dialogs[0].unread, 0);
+  assert.strictEqual((await b.req("dialogs")).dialogs.find(d => d.type === "dm").unread, 0);
 
   const group = await a.req("createGroup", { name: "Тест непрочитанных" });
   await a.req("invite", { chatId: group.chat.id, login: "bob" });
@@ -801,7 +815,7 @@ test("собственное сообщение в личном чате уда�
     0,
     "сообщение должно быть физически удалено из SQLite"
   );
-  assert.strictEqual((await bob.req("dialogs")).dialogs[0].lastMessage, "");
+  assert.strictEqual((await bob.req("dialogs")).dialogs.find(d => d.type === "dm").lastMessage, "");
   
   const repeated = await alice.req("deleteMessage", {
     chatId: chat.id,
@@ -912,8 +926,8 @@ test("удаление личного диалога удаляет перепи
   assert.strictEqual(db.prepare("SELECT COUNT(*) AS n FROM members WHERE chat_id = ?").get(dm.chat.id).n, 0);
   assert.strictEqual(db.prepare("SELECT COUNT(*) AS n FROM chat_reads WHERE chat_id = ?").get(dm.chat.id).n, 0);
 
-  assert.deepStrictEqual((await a.req("dialogs")).dialogs, []);
-  assert.deepStrictEqual((await b.req("dialogs")).dialogs, []);
+  assert.deepStrictEqual((await a.req("dialogs")).dialogs.filter(d => d.type === "dm"), []);
+  assert.deepStrictEqual((await b.req("dialogs")).dialogs.filter(d => d.type === "dm"), []);
 
   const recreated = await b.req("openDm", { login: "alice" });
   assert.notStrictEqual(recreated.chat.id, dm.chat.id);
@@ -1389,4 +1403,140 @@ test("постоянная ссылка профиля: проверка без 
   assert.strictEqual((await anonymous.req("profileLink")).code, "auth");
   assert.strictEqual((await anonymous.req("openProfile", { token: profileToken })).code, "auth");
   assert.strictEqual((await anonymous.req("checkProfile", { token: "invalid" })).code, "profile_invalid");
+});
+
+
+test("системные чаты создаются один раз, приватны и защищают Инфо канал", async t => {
+  const { url, db } = await setup(t);
+  const alice = await signIn(url, "alice");
+  const bob = await signIn(url, "bob");
+
+  ensureSystemChats(db);
+  ensureSystemChats(db);
+
+  assert.strictEqual(db.prepare("SELECT COUNT(*) AS n FROM system_chats WHERE kind = 'info'").get().n, 1);
+  assert.strictEqual(db.prepare("SELECT COUNT(*) AS n FROM system_chats WHERE kind = 'favorites'").get().n, 3);
+
+  const aliceDialogs = (await alice.req("dialogs")).dialogs;
+  const info = aliceDialogs.find(chat => chat.type === "info");
+  const favorites = aliceDialogs.find(chat => chat.type === "favorites");
+  assert.ok(info && favorites);
+  assert.strictEqual(info.canSend, false);
+  assert.strictEqual(info.notificationsEnabled, false);
+  assert.strictEqual((await alice.req("groups")).groups.length, 0);
+
+  const чужиеИзбранные = await bob.req("open", { chatId: favorites.id });
+  assert.strictEqual(чужиеИзбранные.code, "no_chat");
+
+  const deniedSend = await alice.req("send", { chatId: info.id, text: "нельзя" });
+  assert.strictEqual(deniedSend.code, "read_only");
+
+  const inserted = db.prepare(
+    "INSERT INTO messages (chat_id, sender_id, text, created_at) VALUES (?, NULL, ?, ?)"
+  ).run(info.id, "Серверная публикация", Date.now());
+  const deniedDelete = await alice.req("deleteMessage", {
+    chatId: info.id, messageId: Number(inserted.lastInsertRowid)
+  });
+  assert.strictEqual(deniedDelete.code, "read_only");
+
+  const opened = await alice.req("open", { chatId: info.id });
+  assert.strictEqual(opened.chat.type, "info");
+  assert.strictEqual(opened.messages[0].text, "Серверная публикация");
+  await new Promise(resolve => setTimeout(resolve, 1100));
+  assert.ok(bob.events.some(event =>
+    event.type === "message" && event.message.text === "Серверная публикация"
+  ), "Новая публикация должна прийти подключённым пользователям.");
+});
+
+test("пересылка копирует сообщения с исходным автором и чатом", async t => {
+  const { url, db } = await setup(t);
+  const alice = await signIn(url, "alice");
+  const bob = await signIn(url, "bob");
+  const dm = await alice.req("openDm", { login: "bob" });
+
+  const first = await bob.req("send", { chatId: dm.chat.id, text: "Первое сообщение" });
+  const second = await bob.req("send", { chatId: dm.chat.id, text: "Второе сообщение" });
+  const favorites = (await alice.req("dialogs")).dialogs.find(chat => chat.type === "favorites");
+
+  const forwarded = await alice.req("forwardMessages", {
+    sourceChatId: dm.chat.id,
+    messageIds: [second.message.id, first.message.id],
+    targetChatId: favorites.id
+  });
+  assert.ok(forwarded.ok, forwarded.error);
+  assert.deepStrictEqual(forwarded.messages.map(message => message.text), [
+    "Первое сообщение", "Второе сообщение"
+  ]);
+  assert.deepStrictEqual(forwarded.messages[0].forwardedFrom, {
+    login: "bob", chatName: "bob"
+  });
+  assert.strictEqual(forwarded.messages[0].from, "alice");
+
+  const group = await alice.req("createGroup", { name: "Пересылка тест" });
+  await alice.req("invite", { chatId: group.chat.id, login: "bob" });
+  const toGroup = await alice.req("forwardMessages", {
+    sourceChatId: dm.chat.id,
+    messageIds: [first.message.id],
+    targetChatId: group.chat.id
+  });
+  assert.ok(toGroup.ok, toGroup.error);
+  assert.strictEqual(toGroup.messages[0].forwardedFrom.login, "bob");
+
+  const info = (await alice.req("dialogs")).dialogs.find(chat => chat.type === "info");
+  const deniedTarget = await alice.req("forwardMessages", {
+    sourceChatId: dm.chat.id,
+    messageIds: [first.message.id],
+    targetChatId: info.id
+  });
+  assert.strictEqual(deniedTarget.code, "forward_forbidden");
+
+  const deniedSource = await alice.req("forwardMessages", {
+    sourceChatId: info.id,
+    messageIds: [first.message.id],
+    targetChatId: favorites.id
+  });
+  assert.strictEqual(deniedSource.code, "forward_forbidden");
+
+  const removed = await bob.req("deleteMessage", {
+    chatId: dm.chat.id, messageId: first.message.id
+  });
+  assert.ok(removed.ok, removed.error);
+  const saved = await alice.req("history", { chatId: favorites.id });
+  assert.deepStrictEqual(saved.messages.map(message => message.text), [
+    "Первое сообщение", "Второе сообщение"
+  ]);
+  assert.strictEqual(
+    db.prepare("SELECT COUNT(*) AS n FROM messages WHERE chat_id = ? AND forwarded_from_login = 'bob'")
+      .get(favorites.id).n,
+    2
+  );
+});
+
+test("CLI публикует новость в Инфо канал через ту же базу", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "avorerxm-channel-"));
+  const database = path.join(directory, "test.db");
+  try {
+    const initial = openDb(database);
+    initial.prepare("INSERT INTO users (login, password, created_at) VALUES (?, ?, ?)")
+      .run("cliuser", "test-hash", Date.now());
+    initial.close();
+
+    const result = spawnSync(process.execPath, [
+      path.join(__dirname, "admin.js"), "channel-post", "Проверка публикации"
+    ], {
+      cwd: __dirname,
+      encoding: "utf8",
+      env: { ...process.env, XM_DB: database }
+    });
+    assert.strictEqual(result.status, 0, result.stderr || result.stdout);
+
+    const check = openDb(database);
+    const message = check.prepare(`SELECT m.text FROM messages m
+      JOIN system_chats sc ON sc.chat_id = m.chat_id
+      WHERE sc.kind = 'info' ORDER BY m.id DESC LIMIT 1`).get();
+    assert.strictEqual(message.text, "Проверка публикации");
+    check.close();
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });

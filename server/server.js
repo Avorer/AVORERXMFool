@@ -616,8 +616,9 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         JOIN members m ON m.chat_id = c.id
         LEFT JOIN system_chats sc ON sc.chat_id = c.id
         WHERE m.user_id = ? AND (c.type = 'dm' OR sc.kind = 'info')
-        ORDER BY CASE sc.kind WHEN 'info' THEN 0 WHEN 'favorites' THEN 1 ELSE 2 END,
-          lastMessageAt DESC, c.id DESC`).all(me.id, me.id, me.id);
+        ORDER BY unread DESC, lastMessageAt DESC,
+          CASE sc.kind WHEN 'info' THEN 0 WHEN 'favorites' THEN 1 ELSE 2 END,
+          c.id DESC`).all(me.id, me.id, me.id);
       return { dialogs: rows.map(row => ({
         ...describe(me, row),
         unread: row.unread, lastMessageAt: row.lastMessageAt, lastMessage: row.lastMessage

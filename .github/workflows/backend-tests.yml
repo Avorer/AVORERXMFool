@@ -1,3 +1,4 @@
+# Проверка backend на каждом обновлении feature-ветки.
 name: Backend tests
 
 on:

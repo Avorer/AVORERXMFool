@@ -608,10 +608,12 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     dialogs(ws, me) {
       const rows = sql(`SELECT c.id, c.type, c.name,
         sc.kind AS systemKind, sc.owner_id AS systemOwnerId,
-        (SELECT COUNT(*) FROM messages msg WHERE msg.chat_id = c.id
-          AND COALESCE(msg.sender_id, -1) != ?
-          AND msg.id > COALESCE((SELECT last_read_message_id FROM chat_reads
-            WHERE chat_id = c.id AND user_id = ?), 0)) AS unread,
+        CASE WHEN sc.kind = 'info' THEN 0 ELSE
+          (SELECT COUNT(*) FROM messages msg WHERE msg.chat_id = c.id
+            AND COALESCE(msg.sender_id, -1) != ?
+            AND msg.id > COALESCE((SELECT last_read_message_id FROM chat_reads
+              WHERE chat_id = c.id AND user_id = ?), 0))
+        END AS unread,
         COALESCE((SELECT MAX(created_at) FROM messages WHERE chat_id = c.id), 0) AS lastMessageAt,
         COALESCE((SELECT text FROM messages WHERE chat_id = c.id ORDER BY id DESC LIMIT 1), '') AS lastMessage
         FROM chats c

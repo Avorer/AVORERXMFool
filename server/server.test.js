@@ -1446,6 +1446,11 @@ test("системные чаты создаются один раз, прива
   const inserted = db.prepare(
     "INSERT INTO messages (chat_id, sender_id, text, created_at) VALUES (?, NULL, ?, ?)"
   ).run(info.id, "Серверная публикация", Date.now());
+  assert.strictEqual(
+    (await alice.req("dialogs")).dialogs.find(chat => chat.type === "info").unread,
+    0,
+    "Инфо канал не должен создавать счётчик уведомлений."
+  );
   const deniedDelete = await alice.req("deleteMessage", {
     chatId: info.id, messageId: Number(inserted.lastInsertRowid)
   });
@@ -1495,6 +1500,19 @@ test("пересылка копирует сообщения с исходным
   assert.ok(toGroup.ok, toGroup.error);
   assert.strictEqual(toGroup.messages[0].forwardedFrom.login, "bob");
 
+  const groupMessage = await bob.req("send", {
+    chatId: group.chat.id, text: "Сообщение из группы"
+  });
+  const fromGroup = await alice.req("forwardMessages", {
+    sourceChatId: group.chat.id,
+    messageIds: [groupMessage.message.id],
+    targetChatId: favorites.id
+  });
+  assert.ok(fromGroup.ok, fromGroup.error);
+  assert.deepStrictEqual(fromGroup.messages[0].forwardedFrom, {
+    login: "bob", chatName: group.chat.name
+  });
+
   const info = (await alice.req("dialogs")).dialogs.find(chat => chat.type === "info");
   const deniedTarget = await alice.req("forwardMessages", {
     sourceChatId: dm.chat.id,
@@ -1516,12 +1534,12 @@ test("пересылка копирует сообщения с исходным
   assert.ok(removed.ok, removed.error);
   const saved = await alice.req("history", { chatId: favorites.id });
   assert.deepStrictEqual(saved.messages.map(message => message.text), [
-    "Первое сообщение", "Второе сообщение"
+    "Первое сообщение", "Второе сообщение", "Сообщение из группы"
   ]);
   assert.strictEqual(
     db.prepare("SELECT COUNT(*) AS n FROM messages WHERE chat_id = ? AND forwarded_from_login = 'bob'")
       .get(favorites.id).n,
-    2
+    3
   );
 });
 
@@ -1530,24 +1548,36 @@ test("CLI публикует новость в Инфо канал через т
   const database = path.join(directory, "test.db");
   try {
     const initial = openDb(database);
-    initial.prepare("INSERT INTO users (login, password, created_at) VALUES (?, ?, ?)")
-      .run("cliuser", "test-hash", Date.now());
     initial.close();
 
-    const result = spawnSync(process.execPath, [
+    const added = spawnSync(process.execPath, [
+      path.join(__dirname, "admin.js"), "add", "cliuser"
+    ], {
+      cwd: __dirname,
+      input: "cliuser-password\\ncliuser-password\\n",
+      encoding: "utf8",
+      env: { ...process.env, XM_DB: database }
+    });
+    assert.strictEqual(added.status, 0, added.stderr || added.stdout);
+
+    const posted = spawnSync(process.execPath, [
       path.join(__dirname, "admin.js"), "channel-post", "Проверка публикации"
     ], {
       cwd: __dirname,
       encoding: "utf8",
       env: { ...process.env, XM_DB: database }
     });
-    assert.strictEqual(result.status, 0, result.stderr || result.stdout);
+    assert.strictEqual(posted.status, 0, posted.stderr || posted.stdout);
 
     const check = openDb(database);
     const message = check.prepare(`SELECT m.text FROM messages m
       JOIN system_chats sc ON sc.chat_id = m.chat_id
       WHERE sc.kind = 'info' ORDER BY m.id DESC LIMIT 1`).get();
     assert.strictEqual(message.text, "Проверка публикации");
+    const systems = check.prepare(`SELECT sc.kind, COUNT(*) AS n FROM system_chats sc
+      JOIN members m ON m.chat_id = sc.chat_id
+      JOIN users u ON u.id = m.user_id WHERE u.login = 'cliuser' GROUP BY sc.kind`).all();
+    assert.deepStrictEqual(systems.map(row => row.kind).sort(), ["favorites", "info"]);
     check.close();
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });

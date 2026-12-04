@@ -754,6 +754,144 @@ test("квитанции прочтения: личные сообщения, г
   });
 });
 
+test("собственное сообщение в личном чате удаляется у всех без tombstone", async t => {
+  const { url, db } = await setup(t);
+  const alice = await signIn(url, "alice");
+  const bob = await signIn(url, "bob");
+  const bobSecondDevice = await signIn(url, "bob");
+
+  const { chat } = await alice.req("openDm", { login: "bob" });
+  await bob.req("openDm", { login: "alice" });
+
+  const sent = await alice.req("send", {
+    chatId: chat.id,
+    text: "Сообщение, которое нужно удалить"
+  });
+  assert.ok(sent.ok, sent.error);
+  await pause();
+
+  const denied = await bob.req("deleteMessage", {
+    chatId: chat.id,
+    messageId: sent.message.id
+  });
+  assert.strictEqual(denied.ok, false);
+  assert.strictEqual(denied.code, "not_message_owner");
+
+  const deleted = await alice.req("deleteMessage", {
+    chatId: chat.id,
+    messageId: sent.message.id
+  });
+  assert.ok(deleted.ok, deleted.error);
+  assert.strictEqual(deleted.deleted, true);
+  assert.strictEqual(deleted.messageId, sent.message.id);
+  await pause();
+
+  for (const user of [alice, bob, bobSecondDevice]) {
+    assert.ok(user.events.some(event =>
+      event.type === "message_deleted" &&
+      event.chatId === chat.id &&
+      event.messageId === sent.message.id
+    ), "каждое подключение участника должно получить событие удаления");
+    const history = await user.req("history", { chatId: chat.id });
+    assert.deepStrictEqual(history.messages, []);
+  }
+
+  assert.strictEqual(
+    db.prepare("SELECT COUNT(*) AS n FROM messages WHERE id = ?").get(sent.message.id).n,
+    0,
+    "сообщение должно быть физически удалено из SQLite"
+  );
+  assert.strictEqual((await bob.req("dialogs")).dialogs[0].lastMessage, "");
+  
+  const repeated = await alice.req("deleteMessage", {
+    chatId: chat.id,
+    messageId: sent.message.id
+  });
+  assert.strictEqual(repeated.ok, false);
+  assert.strictEqual(repeated.code, "message_not_found");
+
+  const invalid = await alice.req("deleteMessage", {
+    chatId: chat.id,
+    messageId: "не число"
+  });
+  assert.strictEqual(invalid.ok, false);
+});
+
+test("в группе участник удаляет только собственные сообщения", async t => {
+  const { url, db } = await setup(t);
+  const alice = await signIn(url, "alice");
+  const bob = await signIn(url, "bob");
+  const carol = await signIn(url, "carol");
+
+  const { chat } = await alice.req("createGroup", { name: "Удаление сообщений" });
+  await alice.req("invite", { chatId: chat.id, login: "bob" });
+  await alice.req("invite", { chatId: chat.id, login: "carol" });
+  await bob.req("openGroup", { name: chat.name });
+  await carol.req("openGroup", { name: chat.name });
+
+  const sent = await bob.req("send", {
+    chatId: chat.id,
+    text: "Сообщение участника группы"
+  });
+  assert.ok(sent.ok, sent.error);
+  await pause();
+
+  const denied = await alice.req("deleteMessage", {
+    chatId: chat.id,
+    messageId: sent.message.id
+  });
+  assert.strictEqual(denied.ok, false);
+  assert.strictEqual(denied.code, "not_message_owner");
+
+  const deleted = await bob.req("deleteMessage", {
+    chatId: chat.id,
+    messageId: sent.message.id
+  });
+  assert.ok(deleted.ok, deleted.error);
+  await pause();
+
+  for (const user of [alice, bob, carol]) {
+    assert.ok(user.events.some(event =>
+      event.type === "message_deleted" &&
+      event.chatId === chat.id &&
+      event.messageId === sent.message.id
+    ));
+    assert.deepStrictEqual(
+      (await user.req("history", { chatId: chat.id })).messages,
+      []
+    );
+  }
+
+  assert.strictEqual(
+    db.prepare("SELECT COUNT(*) AS n FROM messages WHERE id = ?").get(sent.message.id).n,
+    0
+  );
+});
+
+test("удаление сообщения требует авторизации и членства в чате", async t => {
+  const { url } = await setup(t);
+  const anonymous = await client(url);
+  const alice = await signIn(url, "alice");
+  const carol = await signIn(url, "carol");
+  const { chat } = await alice.req("openDm", { login: "bob" });
+  const sent = await alice.req("send", { chatId: chat.id, text: "Проверка доступа" });
+
+  assert.strictEqual(
+    (await anonymous.req("deleteMessage", {
+      chatId: chat.id,
+      messageId: sent.message.id
+    })).code,
+    "auth"
+  );
+  assert.strictEqual(
+    (await carol.req("deleteMessage", {
+      chatId: chat.id,
+      messageId: sent.message.id
+    })).code,
+    "no_chat"
+  );
+});
+
 test("удаление личного диалога удаляет переписку у обоих", async t => {
   const { url, db } = await setup(t);
   const a = await signIn(url, "alice");

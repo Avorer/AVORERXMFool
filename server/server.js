@@ -588,7 +588,9 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         createdAt: me.created_at,
         email: account.email,
         emailVerified: account.email_verified_at !== null,
-        groups: sql("SELECT COUNT(*) AS n FROM members m JOIN chats c ON c.id = m.chat_id WHERE m.user_id = ? AND c.type = 'group'").get(me.id).n
+        groups: sql(`SELECT COUNT(*) AS n FROM members m JOIN chats c ON c.id = m.chat_id
+          WHERE m.user_id = ? AND c.type = 'group'
+            AND NOT EXISTS (SELECT 1 FROM system_chats sc WHERE sc.chat_id = c.id)`).get(me.id).n
       };
     },
 

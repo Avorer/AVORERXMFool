@@ -31,7 +31,7 @@ function ensureUserSystemChats(db, userId) {
   let infoChatId = infoRow?.id;
   if (!infoChatId) {
     infoChatId = Number(db.prepare(
-      "INSERT INTO chats (type, name, name_key) VALUES ('group', 'Инфо канал', '__system_info_channel__')"
+      "INSERT INTO chats (type, name) VALUES ('group', 'Инфо канал')"
     ).run().lastInsertRowid);
     db.prepare("INSERT INTO system_chats (chat_id, kind, owner_id) VALUES (?, 'info', NULL)")
       .run(infoChatId);
@@ -69,7 +69,7 @@ function ensureSystemChats(db) {
     for (const user of users) ensureUserSystemChats(db, user.id);
     if (!db.prepare("SELECT 1 FROM system_chats WHERE kind = 'info'").get()) {
       const id = Number(db.prepare(
-        "INSERT INTO chats (type, name, name_key) VALUES ('group', 'Инфо канал', '__system_info_channel__')"
+        "INSERT INTO chats (type, name) VALUES ('group', 'Инфо канал')"
       ).run().lastInsertRowid);
       db.prepare("INSERT INTO system_chats (chat_id, kind, owner_id) VALUES (?, 'info', NULL)").run(id);
     }

@@ -1407,9 +1407,21 @@ test("постоянная ссылка профиля: проверка без 
 
 
 test("системные чаты создаются один раз, приватны и защищают Инфо канал", async t => {
-  const { url, db } = await setup(t);
+  const pushes = [];
+  const { url, db } = await setup(t, null, {
+    publicKey: testVapidKeys.publicKey,
+    privateKey: testVapidKeys.privateKey,
+    sendPush: async (...args) => { pushes.push(args); }
+  });
   const alice = await signIn(url, "alice");
   const bob = await signIn(url, "bob");
+  const subscribed = await bob.req("pushSubscribe", {
+    subscription: {
+      endpoint: "https://fcm.googleapis.com/fcm/send/info-channel-test",
+      keys: testPushKeys
+    }
+  });
+  assert.ok(subscribed.ok, subscribed.error);
 
   ensureSystemChats(db);
   ensureSystemChats(db);
@@ -1446,6 +1458,7 @@ test("системные чаты создаются один раз, прива
   assert.ok(bob.events.some(event =>
     event.type === "message" && event.message.text === "Серверная публикация"
   ), "Новая публикация должна прийти подключённым пользователям.");
+  assert.strictEqual(pushes.length, 0, "Инфо канал не должен отправлять Push.");
 });
 
 test("пересылка копирует сообщения с исходным автором и чатом", async t => {

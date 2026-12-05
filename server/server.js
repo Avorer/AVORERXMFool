@@ -14,6 +14,7 @@ const { createPushService } = require("./push");
 const SESSION_MS = 30 * 24 * 3600 * 1000;
 const PAGE = 50;
 const TEXT_MAX = 2000;
+const TEXT_TOTAL_MAX = 100000;
 const FORWARD_MAX = 50;
 const RESERVED_GROUP_NAMES = new Set(["информационный канал", "инфо канал", "избранные", "избранное"]);
 const FAIL_WINDOW = 5 * 60 * 1000;
@@ -293,7 +294,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     });
   });
 
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
 
   const isLocal = value => /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(value);
   server.on("upgrade", (req, socket, head) => {
@@ -906,20 +907,74 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       }
       const text = typeof data.text === "string" ? data.text.trim() : "";
       if (!text) throw new Fail("Пустое сообщение.");
-      if (text.length > TEXT_MAX) throw new Fail("Сообщение длиннее " + TEXT_MAX + " символов.");
+
+      const characters = Array.from(text);
+      if (characters.length > TEXT_TOTAL_MAX) {
+        throw new Fail("Текст сообщения не должен превышать " + TEXT_TOTAL_MAX + " символов.");
+      }
+
+      // Разбиваем по границе слова, когда рядом есть пробел или перенос строки.
+      // Если подходящей границы нет, делим ровно по лимиту, не разрывая emoji.
+      const parts = [];
+      let offset = 0;
+      while (offset < characters.length) {
+        let end = Math.min(offset + TEXT_MAX, characters.length);
+        if (end < characters.length) {
+          const minEnd = offset + Math.floor(TEXT_MAX * 0.7);
+          for (let i = end - 1; i >= minEnd; i--) {
+            if (/\\s/u.test(characters[i])) {
+              end = i + 1;
+              break;
+            }
+          }
+        }
+        parts.push(characters.slice(offset, end).join(""));
+        offset = end;
+      }
+
       ws.sent = (ws.sent || []).filter(t => Date.now() - t < 5000);
       if (ws.sent.length >= 10) throw new Fail("Слишком часто. Подожди пару секунд.");
       ws.sent.push(Date.now());
-      const id = sql("INSERT INTO messages (chat_id, sender_id, text, created_at) VALUES (?, ?, ?, ?)").run(chat.id, me.id, text, Date.now()).lastInsertRowid;
-      const message = withReadReceipts(sql(MESSAGE + " WHERE m.id = ?").get(id));
-      const recipients = memberIds(chat.id).filter(userId => userId !== me.id);
 
-      for (const userId of memberIds(chat.id)) {
-        // для диалога у каждой стороны своё название — имя собеседника
-        sendToUsers([userId], { type: "message", message, chat: describe({ id: userId }, chat) }, ws);
+      // Все части сохраняются одной транзакцией: при ошибке не останется половины текста.
+      const messages = [];
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        for (const part of parts) {
+          const result = sql("INSERT INTO messages (chat_id, sender_id, text, created_at) VALUES (?, ?, ?, ?)")
+            .run(chat.id, me.id, part, Date.now());
+          messages.push(withReadReceipts(
+            sql(MESSAGE + " WHERE m.id = ?").get(Number(result.lastInsertRowid))
+          ));
+        }
+        db.exec("COMMIT");
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
       }
 
-      // Push не содержит текст сообщения и не задерживает WebSocket-доставку.
+      const members = memberIds(chat.id);
+      for (const message of messages) {
+        for (const userId of members) {
+          // для диалога у каждой стороны своё название — имя собеседника
+          sendToUsers([userId], {
+            type: "message", message, chat: describe({ id: userId }, chat)
+          }, ws);
+        }
+      }
+
+      // Старый фронтенд добавляет message из ответа сам. Остальные части
+      // отправляем автору событиями после ответа, чтобы сохранить порядок и не менять фронтенд.
+      if (messages.length > 1) {
+        setImmediate(() => {
+          for (const message of messages.slice(1)) {
+            push(ws, { type: "message", message, chat: describe(me, chat) });
+          }
+        });
+      }
+
+      // Push не содержит текст сообщения и отправляется один раз на всю отправку.
+      const recipients = members.filter(userId => userId !== me.id);
       if (recipients.length) {
         pushService.notify(recipients, {
           type: "message",
@@ -928,7 +983,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         });
       }
 
-      return { message };
+      return { message: messages[0], messages };
     },
 
     forwardMessages(ws, me, data) {

@@ -4,7 +4,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { WebSocketServer } = require("ws");
-const { openDb, hashPassword, checkPassword, cleanLogin, validPassword, LOGIN_RE, PASSWORD_MIN } = require("./db");
+const {
+  openDb, ensureSystemChats, ensureUserSystemChats,
+  hashPassword, checkPassword, cleanLogin, validPassword, LOGIN_RE, PASSWORD_MIN
+} = require("./db");
 const { sendEmail: sendEmailViaResend } = require("./email");
 const { createPushService } = require("./push");
 
@@ -26,6 +29,7 @@ function loadConfig() {
 }
 
 function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmailViaResend, emailCodeSecret = process.env.EMAIL_CODE_SECRET || "", pushOptions = {} } = {}) {
+  ensureSystemChats(db);
   const sql = text => db.prepare(text);
   const pushService = createPushService(db, pushOptions);
   const sha = value => crypto.createHash("sha256").update(value).digest("hex");
@@ -371,26 +375,46 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
   }
 
   function myChat(me, chatId) {
-    const chat = sql(`SELECT c.id, c.type, c.name FROM chats c JOIN members m ON m.chat_id = c.id
-                      WHERE c.id = ? AND m.user_id = ?`).get(Number(chatId) || 0, me.id);
-    if (!chat) throw new Fail("Чат недоступен.", "no_chat");
+    const chat = sql(`SELECT c.id, c.type, c.name,
+        sc.kind AS systemKind, sc.owner_id AS systemOwnerId
+      FROM chats c
+      JOIN members m ON m.chat_id = c.id
+      LEFT JOIN system_chats sc ON sc.chat_id = c.id
+      WHERE c.id = ? AND m.user_id = ?`).get(Number(chatId) || 0, me.id);
+    if (!chat || (chat.systemKind === "favorites" && chat.systemOwnerId !== me.id)) {
+      throw new Fail("Чат недоступен.", "no_chat");
+    }
     return chat;
   }
 
   function myGroup(me, chatId) {
     const chat = myChat(me, chatId);
-    if (chat.type !== "group") throw new Fail("Это не группа.");
+    if (chat.type !== "group" || chat.systemKind) throw new Fail("Это не группа.");
     return chat;
   }
 
   function describe(me, chat) {
+    if (chat.systemKind === "info") {
+      return {
+        id: chat.id, type: "info", name: "Инфо канал",
+        canSend: false, canForwardTo: false, notificationsEnabled: false
+      };
+    }
+    if (chat.systemKind === "favorites") {
+      return {
+        id: chat.id, type: "favorites", name: "Избранные",
+        canSend: true, canForwardTo: true, notificationsEnabled: true
+      };
+    }
     if (chat.type === "group") return { id: chat.id, type: "group", name: chat.name };
     const peer = sql("SELECT u.login FROM members m JOIN users u ON u.id = m.user_id WHERE m.chat_id = ? AND m.user_id != ?").get(chat.id, me.id);
     return { id: chat.id, type: "dm", name: peer ? peer.login : "удалён" };
   }
 
   const MESSAGE = `SELECT m.id, m.chat_id AS chatId, m.sender_id AS senderId,
-                   m.text, m.created_at AS time, u.login AS "from"
+                   m.text, m.created_at AS time, u.login AS "from",
+                   m.forwarded_from_login AS forwardedFromLogin,
+                   m.forwarded_from_chat_name AS forwardedFromChatName
                    FROM messages m LEFT JOIN users u ON u.id = m.sender_id`;
 
   function withReadReceipts(message) {
@@ -410,8 +434,15 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       WHERE chat_id = ? AND (? IS NULL OR user_id != ?)`)
       .get(message.chatId, message.senderId, message.senderId).count;
 
+    const { forwardedFromLogin, forwardedFromChatName, ...publicMessage } = message;
     return {
-      ...message,
+      ...publicMessage,
+      ...(forwardedFromLogin ? {
+        forwardedFrom: {
+          login: forwardedFromLogin,
+          chatName: forwardedFromChatName || ""
+        }
+      } : {}),
       readBy: { count: readers.length, total, readers }
     };
   }
@@ -557,7 +588,9 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         createdAt: me.created_at,
         email: account.email,
         emailVerified: account.email_verified_at !== null,
-        groups: sql("SELECT COUNT(*) AS n FROM members m JOIN chats c ON c.id = m.chat_id WHERE m.user_id = ? AND c.type = 'group'").get(me.id).n
+        groups: sql(`SELECT COUNT(*) AS n FROM members m JOIN chats c ON c.id = m.chat_id
+          WHERE m.user_id = ? AND c.type = 'group'
+            AND NOT EXISTS (SELECT 1 FROM system_chats sc WHERE sc.chat_id = c.id)`).get(me.id).n
       };
     },
 
@@ -573,16 +606,25 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     },
 
     dialogs(ws, me) {
-      const rows = sql(`SELECT c.id,
-        (SELECT COUNT(*) FROM messages msg WHERE msg.chat_id = c.id AND msg.sender_id != ?
-          AND msg.id > COALESCE((SELECT last_read_message_id FROM chat_reads
-            WHERE chat_id = c.id AND user_id = ?), 0)) AS unread,
+      const rows = sql(`SELECT c.id, c.type, c.name,
+        sc.kind AS systemKind, sc.owner_id AS systemOwnerId,
+        CASE WHEN sc.kind = 'info' THEN 0 ELSE
+          (SELECT COUNT(*) FROM messages msg WHERE msg.chat_id = c.id
+            AND COALESCE(msg.sender_id, -1) != ?
+            AND msg.id > COALESCE((SELECT last_read_message_id FROM chat_reads
+              WHERE chat_id = c.id AND user_id = ?), 0))
+        END AS unread,
         COALESCE((SELECT MAX(created_at) FROM messages WHERE chat_id = c.id), 0) AS lastMessageAt,
         COALESCE((SELECT text FROM messages WHERE chat_id = c.id ORDER BY id DESC LIMIT 1), '') AS lastMessage
-        FROM chats c JOIN members m ON m.chat_id = c.id
-        WHERE m.user_id = ? AND c.type = 'dm'`).all(me.id, me.id, me.id);
+        FROM chats c
+        JOIN members m ON m.chat_id = c.id
+        LEFT JOIN system_chats sc ON sc.chat_id = c.id
+        WHERE m.user_id = ? AND (c.type = 'dm' OR sc.kind = 'info')
+        ORDER BY unread DESC, lastMessageAt DESC,
+          CASE sc.kind WHEN 'info' THEN 0 WHEN 'favorites' THEN 1 ELSE 2 END,
+          c.id DESC`).all(me.id, me.id, me.id);
       return { dialogs: rows.map(row => ({
-        ...describe(me, { id: row.id, type: "dm" }),
+        ...describe(me, row),
         unread: row.unread, lastMessageAt: row.lastMessageAt, lastMessage: row.lastMessage
       })) };
     },
@@ -614,7 +656,9 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         COALESCE((SELECT MAX(created_at) FROM messages WHERE chat_id = c.id), 0) AS lastMessageAt,
         COALESCE((SELECT text FROM messages WHERE chat_id = c.id ORDER BY id DESC LIMIT 1), '') AS lastMessage
         FROM chats c JOIN members m ON m.chat_id = c.id
-        WHERE m.user_id = ? AND c.type = 'group' ORDER BY c.name_key`).all(me.id, me.id, me.id) };
+        WHERE m.user_id = ? AND c.type = 'group'
+          AND NOT EXISTS (SELECT 1 FROM system_chats sc WHERE sc.chat_id = c.id)
+        ORDER BY c.name_key`).all(me.id, me.id, me.id) };
     },
 
     createGroup(ws, me, data) {
@@ -630,8 +674,10 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
 
     openGroup(ws, me, data) {
       const key = String(data.name ?? "").replace(/\s+/g, " ").trim().toLowerCase();
-      const chat = sql(`SELECT c.id, c.type, c.name FROM chats c JOIN members m ON m.chat_id = c.id
-                        WHERE c.name_key = ? AND m.user_id = ?`).get(key, me.id);
+      const chat = sql(`SELECT c.id, c.type, c.name FROM chats c
+        JOIN members m ON m.chat_id = c.id
+        WHERE c.name_key = ? AND m.user_id = ? AND c.type = 'group'
+          AND NOT EXISTS (SELECT 1 FROM system_chats sc WHERE sc.chat_id = c.id)`).get(key, me.id);
       if (!chat) throw new Fail("У тебя нет такой группы.");
       markRead(chat.id, me.id, null, ws);
       return { chat: describe(me, chat), ...history(chat.id) };
@@ -803,7 +849,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
 
     deleteDm(ws, me, data) {
       const chat = myChat(me, data.chatId);
-      if (chat.type !== "dm") throw new Fail("Удалять этим способом можно только личные диалоги.");
+      if (chat.type !== "dm" || chat.systemKind) throw new Fail("Удалять этим способом можно только обычные личные диалоги.");
 
       const participants = memberIds(chat.id);
       if (participants.length !== 2) throw new Fail("Некорректный состав личного диалога.");
@@ -816,6 +862,9 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
 
     deleteMessage(ws, me, data) {
       const chat = myChat(me, data.chatId);
+      if (chat.systemKind === "info") {
+        throw new Fail("Инфо канал доступен только для чтения.", "read_only");
+      }
       const messageId = data.messageId;
 
       if (!Number.isSafeInteger(messageId) || messageId < 1) {
@@ -849,6 +898,9 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
 
     send(ws, me, data) {
       const chat = myChat(me, data.chatId);
+      if (chat.systemKind === "info") {
+        throw new Fail("Инфо канал доступен только для чтения.", "read_only");
+      }
       const text = typeof data.text === "string" ? data.text.trim() : "";
       if (!text) throw new Fail("Пустое сообщение.");
       if (text.length > TEXT_MAX) throw new Fail("Сообщение длиннее " + TEXT_MAX + " символов.");
@@ -865,13 +917,85 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       }
 
       // Push не содержит текст сообщения и не задерживает WebSocket-доставку.
-      pushService.notify(recipients, {
-        type: "message",
-        chatId: chat.id,
-        senderName: me.login
-      });
+      if (recipients.length) {
+        pushService.notify(recipients, {
+          type: "message",
+          chatId: chat.id,
+          senderName: me.login
+        });
+      }
 
       return { message };
+    },
+
+    forwardMessages(ws, me, data) {
+      const source = myChat(me, data.sourceChatId);
+      const target = myChat(me, data.targetChatId);
+      if (source.systemKind === "info") {
+        throw new Fail("Нельзя пересылать сообщения из Инфо канала.", "forward_forbidden");
+      }
+      if (target.systemKind === "info") {
+        throw new Fail("Инфо канал нельзя выбирать получателем.", "forward_forbidden");
+      }
+      if (source.id === target.id) {
+        throw new Fail("Выбери другой чат для пересылки.", "invalid_target");
+      }
+      if (!Array.isArray(data.messageIds) || data.messageIds.length < 1 ||
+          data.messageIds.length > 50 ||
+          data.messageIds.some(id => !Number.isSafeInteger(id) || id < 1) ||
+          new Set(data.messageIds).size !== data.messageIds.length) {
+        throw new Fail("Некорректный список сообщений для пересылки.", "invalid_messages");
+      }
+
+      ws.sent = (ws.sent || []).filter(time => Date.now() - time < 5000);
+      if (ws.sent.length >= 10) throw new Fail("Слишком часто. Подожди пару секунд.");
+      ws.sent.push(Date.now());
+
+      const placeholders = data.messageIds.map(() => "?").join(",");
+      const originals = sql(MESSAGE + ` WHERE m.chat_id = ? AND m.id IN (${placeholders}) ORDER BY m.id`)
+        .all(source.id, ...data.messageIds);
+      if (originals.length !== data.messageIds.length) {
+        throw new Fail("Одно или несколько сообщений уже недоступны.", "message_not_found");
+      }
+
+      const sourceName = describe(me, source).name;
+      const created = [];
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        for (const original of originals) {
+          const forwardedLogin = original.forwardedFromLogin || original.from || "удалён";
+          const forwardedChatName = original.forwardedFromChatName || sourceName;
+          const result = sql(`INSERT INTO messages
+            (chat_id, sender_id, text, created_at, forwarded_from_login, forwarded_from_chat_name)
+            VALUES (?, ?, ?, ?, ?, ?)`).run(
+              target.id, me.id, original.text, Date.now(),
+              forwardedLogin, forwardedChatName
+            );
+          const message = withReadReceipts(
+            sql(MESSAGE + " WHERE m.id = ?").get(Number(result.lastInsertRowid))
+          );
+          created.push(message);
+        }
+        db.exec("COMMIT");
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+
+      const recipients = memberIds(target.id).filter(userId => userId !== me.id);
+      for (const message of created) {
+        for (const userId of memberIds(target.id)) {
+          sendToUsers([userId], {
+            type: "message", message, chat: describe({ id: userId }, target)
+          }, ws);
+        }
+      }
+      if (recipients.length) {
+        pushService.notify(recipients, {
+          type: "message", chatId: target.id, senderName: me.login
+        });
+      }
+      return { messages: created };
     },
 
     async rename(ws, me, data) {
@@ -1066,6 +1190,28 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     }
   };
 
+  const infoChatId = sql("SELECT chat_id FROM system_chats WHERE kind = 'info'").get()?.chat_id;
+  let infoBroadcastCursor = infoChatId
+    ? sql("SELECT COALESCE(MAX(id), 0) AS id FROM messages WHERE chat_id = ?").get(infoChatId).id
+    : 0;
+  const channelPoll = setInterval(() => {
+    if (!infoChatId) return;
+    const rows = sql(MESSAGE + " WHERE m.chat_id = ? AND m.id > ? ORDER BY m.id LIMIT 100")
+      .all(infoChatId, infoBroadcastCursor);
+    for (const row of rows) {
+      infoBroadcastCursor = row.id;
+      sendToUsers(memberIds(infoChatId), {
+        type: "message",
+        message: withReadReceipts(row),
+        chat: {
+          id: infoChatId, type: "info", name: "Инфо канал",
+          canSend: false, canForwardTo: false, notificationsEnabled: false
+        }
+      });
+    }
+  }, 1000);
+  channelPoll.unref();
+
   async function confirmPassword(ws, me, password) {
     const forgive = attempt(ws, me.login);
     if (typeof password !== "string" || password.length > 128 || !await checkPassword(password, me.password)) throw new Fail("Неверный текущий пароль.");
@@ -1133,12 +1279,16 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         attempt(ws, login);
 
         let result;
+        db.exec("BEGIN IMMEDIATE");
         try {
           result = sql(`INSERT INTO users
             (login, password, created_at, email, email_verified_at)
             VALUES (?, ?, ?, ?, ?)`)
             .run(login, passwordHash, Date.now(), challenge.email, Date.now());
+          ensureUserSystemChats(db, Number(result.lastInsertRowid));
+          db.exec("COMMIT");
         } catch (error) {
+          db.exec("ROLLBACK");
           if (String(error.message).includes("UNIQUE constraint failed")) {
             if (sql("SELECT 1 FROM users WHERE login = ?").get(login)) {
               throw new Fail("Этот логин уже занят.", "login_taken");
@@ -1338,6 +1488,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
 
   function close() {
     clearInterval(heartbeat);
+    clearInterval(channelPoll);
     for (const ws of wss.clients) ws.terminate();
     return new Promise(done => server.close(done));
   }

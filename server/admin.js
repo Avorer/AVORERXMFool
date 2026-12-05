@@ -1,7 +1,10 @@
 // Управление пользователями. Запускается только на твоём ПК:
 //   node admin.js add <login> | passwd <login> | del <login> | list
 const readline = require("node:readline");
-const { openDb, hashPassword, cleanLogin, validPassword, LOGIN_RE, PASSWORD_MIN } = require("./db");
+const {
+  openDb, ensureUserSystemChats, hashPassword, cleanLogin,
+  validPassword, LOGIN_RE, PASSWORD_MIN
+} = require("./db");
 
 // пароль спрашиваем скрытно, чтобы он не остался в истории консоли
 function makeAsker() {
@@ -35,7 +38,7 @@ async function askNewPassword() {
 }
 
 async function main() {
-  const [action, rawLogin] = process.argv.slice(2);
+  const [action, rawLogin, ...extraArgs] = process.argv.slice(2);
   const db = openDb();
   const login = cleanLogin(rawLogin);
   const find = () => {
@@ -44,14 +47,33 @@ async function main() {
     return user;
   };
 
-  if (action === "list") {
+  if (action === "channel-post") {
+    const text = [rawLogin, ...extraArgs].filter(Boolean).join(" ").trim();
+    if (!text) throw new Error("Укажи текст новости.");
+    if (text.length > 2000) throw new Error("Новость длиннее 2000 символов.");
+    const channel = db.prepare(`SELECT c.id FROM chats c
+      JOIN system_chats sc ON sc.chat_id = c.id WHERE sc.kind = 'info'`).get();
+    if (!channel) throw new Error("Инфо канал не найден.");
+    db.prepare("INSERT INTO messages (chat_id, sender_id, text, created_at) VALUES (?, NULL, ?, ?)")
+      .run(channel.id, text, Date.now());
+    console.log("Новость опубликована в Инфо канале.");
+  } else if (action === "list") {
     const users = db.prepare("SELECT login FROM users ORDER BY login").all();
     console.log(users.length ? users.map(u => u.login).join("\n") : "Пользователей пока нет.");
   } else if (action === "add") {
     if (!LOGIN_RE.test(login)) throw new Error("Логин: 3–24 символа, латиница, цифры, точка, _ или -.");
     if (db.prepare("SELECT 1 FROM users WHERE login = ?").get(login)) throw new Error("Такой логин уже есть.");
     const hash = await hashPassword(await askNewPassword());
-    db.prepare("INSERT INTO users (login, password, created_at) VALUES (?, ?, ?)").run(login, hash, Date.now());
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = db.prepare("INSERT INTO users (login, password, created_at) VALUES (?, ?, ?)")
+        .run(login, hash, Date.now());
+      ensureUserSystemChats(db, Number(result.lastInsertRowid));
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
     console.log("Пользователь " + login + " создан.");
   } else if (action === "passwd") {
     const user = find();
@@ -64,10 +86,10 @@ async function main() {
     // личные диалоги удаляются, сообщения в группах остаются с пометкой «удалён»
     db.prepare("DELETE FROM chats WHERE type = 'dm' AND id IN (SELECT chat_id FROM members WHERE user_id = ?)").run(user.id);
     db.prepare("DELETE FROM users WHERE id = ?").run(user.id);
-    db.exec("DELETE FROM chats WHERE type = 'group' AND id NOT IN (SELECT chat_id FROM members)");
+    db.exec("DELETE FROM chats WHERE type = 'group' AND id NOT IN (SELECT chat_id FROM members) AND id NOT IN (SELECT chat_id FROM system_chats)");
     console.log("Пользователь " + login + " удалён.");
   } else {
-    console.log("Команды: node admin.js add <login> | passwd <login> | del <login> | list");
+    console.log("Команды: node admin.js add <login> | passwd <login> | del <login> | list | channel-post \"Текст новости\"");
   }
   db.close();
 }

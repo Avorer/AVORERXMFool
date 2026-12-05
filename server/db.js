@@ -25,6 +25,61 @@ async function checkPassword(password, stored) {
   return crypto.timingSafeEqual(key, expected);
 }
 
+function ensureUserSystemChats(db, userId) {
+  const infoRow = db.prepare(`SELECT c.id FROM chats c
+    JOIN system_chats sc ON sc.chat_id = c.id WHERE sc.kind = 'info'`).get();
+  let infoChatId = infoRow?.id;
+  if (!infoChatId) {
+    infoChatId = Number(db.prepare(
+      "INSERT INTO chats (type, name) VALUES ('group', 'Инфо канал')"
+    ).run().lastInsertRowid);
+    db.prepare("INSERT INTO system_chats (chat_id, kind, owner_id) VALUES (?, 'info', NULL)")
+      .run(infoChatId);
+  }
+
+  let favorites = db.prepare(
+    "SELECT chat_id AS id FROM system_chats WHERE kind = 'favorites' AND owner_id = ?"
+  ).get(userId);
+  let favoritesChatId = favorites?.id;
+  if (!favoritesChatId) {
+    favoritesChatId = Number(db.prepare("INSERT INTO chats (type) VALUES ('dm')").run().lastInsertRowid);
+    db.prepare("INSERT INTO system_chats (chat_id, kind, owner_id) VALUES (?, 'favorites', ?)")
+      .run(favoritesChatId, userId);
+  }
+
+  const addMember = db.prepare("INSERT OR IGNORE INTO members (chat_id, user_id) VALUES (?, ?)");
+  addMember.run(infoChatId, userId);
+  addMember.run(favoritesChatId, userId);
+
+  const infoLast = db.prepare(
+    "SELECT COALESCE(MAX(id), 0) AS id FROM messages WHERE chat_id = ?"
+  ).get(infoChatId).id;
+  db.prepare("INSERT OR IGNORE INTO chat_reads (chat_id, user_id, last_read_message_id) VALUES (?, ?, ?)")
+    .run(infoChatId, userId, infoLast);
+  db.prepare("INSERT OR IGNORE INTO chat_reads (chat_id, user_id, last_read_message_id) VALUES (?, ?, 0)")
+    .run(favoritesChatId, userId);
+
+  return { infoChatId, favoritesChatId };
+}
+
+function ensureSystemChats(db) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const users = db.prepare("SELECT id FROM users ORDER BY id").all();
+    for (const user of users) ensureUserSystemChats(db, user.id);
+    if (!db.prepare("SELECT 1 FROM system_chats WHERE kind = 'info'").get()) {
+      const id = Number(db.prepare(
+        "INSERT INTO chats (type, name) VALUES ('group', 'Инфо канал')"
+      ).run().lastInsertRowid);
+      db.prepare("INSERT INTO system_chats (chat_id, kind, owner_id) VALUES (?, 'info', NULL)").run(id);
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
 function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorerxm.db")) {
   if (file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
@@ -55,6 +110,20 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       PRIMARY KEY (chat_id, user_id)
     );
+
+    CREATE TABLE IF NOT EXISTS system_chats (
+      chat_id INTEGER PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK (kind IN ('info', 'favorites')),
+      owner_id INTEGER UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+      CHECK (
+        (kind = 'info' AND owner_id IS NULL) OR
+        (kind = 'favorites' AND owner_id IS NOT NULL)
+      )
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS system_info_chat_unique
+      ON system_chats(kind) WHERE kind = 'info';
+    CREATE UNIQUE INDEX IF NOT EXISTS system_favorites_owner_unique
+      ON system_chats(owner_id) WHERE kind = 'favorites';
     CREATE TABLE IF NOT EXISTS messages (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
@@ -109,6 +178,14 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
     FROM members m;
   `);
 
+  const messageColumns = db.prepare("PRAGMA table_info(messages)").all();
+  if (!messageColumns.some(column => column.name === "forwarded_from_login")) {
+    db.exec("ALTER TABLE messages ADD COLUMN forwarded_from_login TEXT");
+  }
+  if (!messageColumns.some(column => column.name === "forwarded_from_chat_name")) {
+    db.exec("ALTER TABLE messages ADD COLUMN forwarded_from_chat_name TEXT");
+  }
+
   const userColumns = db.prepare("PRAGMA table_info(users)").all();
   if (!userColumns.some(column => column.name === "last_seen")) {
     db.exec("ALTER TABLE users ADD COLUMN last_seen INTEGER");
@@ -150,7 +227,12 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
       ON email_challenges(expires_at);
   `);
 
+  ensureSystemChats(db);
   return db;
 }
 
-module.exports = { openDb, hashPassword, checkPassword, cleanLogin, validPassword, LOGIN_RE, PASSWORD_MIN, PASSWORD_MAX };
+module.exports = {
+  openDb, ensureSystemChats, ensureUserSystemChats,
+  hashPassword, checkPassword, cleanLogin, validPassword,
+  LOGIN_RE, PASSWORD_MIN, PASSWORD_MAX
+};

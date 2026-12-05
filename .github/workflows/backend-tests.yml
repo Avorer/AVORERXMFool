@@ -1,0 +1,30 @@
+# Проверка backend на каждом обновлении feature-ветки. Повторный запуск после исправления теста CLI.
+name: Backend tests
+
+on:
+  push:
+    branches:
+      - feature/info-channel-favorites-forwarding
+  pull_request:
+    paths:
+      - "server/**"
+      - ".github/workflows/backend-tests.yml"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Получить исходный код
+        uses: actions/checkout@v4
+      - name: Установить Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - name: Установить зависимости
+        run: npm ci
+        working-directory: server
+      - name: Запустить тесты
+        run: npm test
+        working-directory: server

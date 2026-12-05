@@ -294,7 +294,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     });
   });
 
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 512 * 1024 });
 
   const isLocal = value => /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(value);
   server.on("upgrade", (req, socket, head) => {

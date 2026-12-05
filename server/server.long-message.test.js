@@ -44,8 +44,10 @@ function connect(url) {
       }
     });
     ws.on("error", reject);
+    const closed = new Promise(done => ws.once("close", done));
     ws.on("open", () => resolve({
       events,
+      closed,
       req(type, data = {}) {
         const id = ++rid;
         return new Promise(done => {
@@ -165,4 +167,36 @@ test("слишком большой текст отклоняется целик
     0
   );
   await alice.close();
+});
+
+test("длинный текст делится по пробелам и переносам, а не посреди слова", async t => {
+  const { url } = await setup(t);
+  const alice = await signIn(url, "alice");
+  const favorites = (await alice.req("dialogs")).dialogs.find(dialog => dialog.type === "favorites");
+  for (const gap of [" ", "\n"]) {
+    const sent = await alice.req("send", { chatId: favorites.id, text: ("слово" + gap).repeat(700) + "конец" });
+    assert.ok(sent.ok, sent.error);
+    assert.ok(sent.messages.length > 1);
+    for (const message of sent.messages.slice(0, -1)) assert.ok(message.text.endsWith("слово" + gap));
+  }
+  await alice.close();
+});
+
+test("лимит отправки считает части длинных сообщений", async t => {
+  const { url } = await setup(t);
+  const alice = await signIn(url, "alice");
+  const favorites = (await alice.req("dialogs")).dialogs.find(dialog => dialog.type === "favorites");
+  const send = text => alice.req("send", { chatId: favorites.id, text });
+  const longest = await send("x".repeat(100000)); // один максимальный текст проходит
+  assert.ok(longest.ok, longest.error);
+  assert.strictEqual((await send("x".repeat(100000))).ok, false);
+  assert.ok((await send("короткое")).ok);
+  await alice.close();
+});
+
+test("до входа большие пакеты отклоняются", async t => {
+  const { url } = await setup(t);
+  const client = await connect(url);
+  client.req("login", { login: "alice", password: "x".repeat(20000) });
+  await client.closed;
 });

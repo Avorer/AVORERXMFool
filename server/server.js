@@ -16,6 +16,9 @@ const PAGE = 50;
 const TEXT_MAX = 2000;
 const TEXT_TOTAL_MAX = 100000;
 const FORWARD_MAX = 50;
+// частей за 5 секунд: хватает на один текст максимальной длины (не больше 72 частей)
+const SEND_PARTS_MAX = 75;
+const ANON_PAYLOAD_MAX = 16 * 1024;
 const RESERVED_GROUP_NAMES = new Set(["информационный канал", "инфо канал", "избранные", "избранное"]);
 const FAIL_WINDOW = 5 * 60 * 1000;
 const WEB = path.join(__dirname, "..", "docs");
@@ -922,7 +925,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         if (end < characters.length) {
           const minEnd = offset + Math.floor(TEXT_MAX * 0.7);
           for (let i = end - 1; i >= minEnd; i--) {
-            if (/\\s/u.test(characters[i])) {
+            if (/\s/u.test(characters[i])) {
               end = i + 1;
               break;
             }
@@ -932,9 +935,15 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         offset = end;
       }
 
-      ws.sent = (ws.sent || []).filter(t => Date.now() - t < 5000);
-      if (ws.sent.length >= 10) throw new Fail("Слишком часто. Подожди пару секунд.");
-      ws.sent.push(Date.now());
+      const now = Date.now();
+      ws.sent = (ws.sent || []).filter(time => now - time < 5000);
+      // длинный текст считается по числу частей, иначе им можно обойти защиту от спама
+      ws.parts = (ws.parts || []).filter(time => now - time < 5000);
+      if (ws.sent.length >= 10 || ws.parts.length + parts.length > SEND_PARTS_MAX) {
+        throw new Fail("Слишком часто. Подожди пару секунд.");
+      }
+      ws.sent.push(now);
+      for (let i = 0; i < parts.length; i++) ws.parts.push(now);
 
       // Все части сохраняются одной транзакцией: при ошибке не останется половины текста.
       const messages = [];
@@ -1514,6 +1523,8 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     ws.on("pong", () => { ws.alive = true; });
     ws.on("error", () => {});
     ws.on("message", raw => {
+      // большие пакеты нужны только для длинных сообщений, то есть после входа
+      if (!ws.userId && raw.length > ANON_PAYLOAD_MAX) return ws.close(1009);
       let data;
       try { data = JSON.parse(raw); } catch (e) { return ws.close(1008); }
       if (!data || typeof data !== "object" || ++waiting > 20) return ws.close(1008);

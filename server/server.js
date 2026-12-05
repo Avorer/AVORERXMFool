@@ -608,13 +608,12 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     dialogs(ws, me) {
       const rows = sql(`SELECT c.id, c.type, c.name,
         sc.kind AS systemKind, sc.owner_id AS systemOwnerId,
-        CASE WHEN sc.kind = 'info' THEN 0 ELSE
-          (SELECT COUNT(*) FROM messages msg WHERE msg.chat_id = c.id
-            AND COALESCE(msg.sender_id, -1) != ?
-            AND msg.id > COALESCE((SELECT last_read_message_id FROM chat_reads
-              WHERE chat_id = c.id AND user_id = ?), 0))
-        END AS unread,
+        (SELECT COUNT(*) FROM messages msg WHERE msg.chat_id = c.id
+          AND COALESCE(msg.sender_id, -1) != ?
+          AND msg.id > COALESCE((SELECT last_read_message_id FROM chat_reads
+            WHERE chat_id = c.id AND user_id = ?), 0)) AS unread,
         COALESCE((SELECT MAX(created_at) FROM messages WHERE chat_id = c.id), 0) AS lastMessageAt,
+        COALESCE((SELECT MAX(id) FROM messages WHERE chat_id = c.id), 0) AS lastMessageId,
         COALESCE((SELECT text FROM messages WHERE chat_id = c.id ORDER BY id DESC LIMIT 1), '') AS lastMessage
         FROM chats c
         JOIN members m ON m.chat_id = c.id
@@ -625,7 +624,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
           c.id DESC`).all(me.id, me.id, me.id);
       return { dialogs: rows.map(row => ({
         ...describe(me, row),
-        unread: row.unread, lastMessageAt: row.lastMessageAt, lastMessage: row.lastMessage
+        unread: row.unread, lastMessageAt: row.lastMessageAt, lastMessageId: row.lastMessageId, lastMessage: row.lastMessage
       })) };
     },
 

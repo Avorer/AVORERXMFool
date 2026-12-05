@@ -90,7 +90,7 @@ test("длинный текст делится на сообщения и цел
   const chatId = opened.chat.id;
 
   // Более 16 КБ в UTF-8: проверяем увеличенный лимит WebSocket и Unicode.
-  const original = ("Привет, мир! 😀 Это длинное сообщение.\n").repeat(500);
+  const original = ("Привет, мир! 😀 Это длинное сообщение.\n").repeat(500).trim();
   assert.ok(Buffer.byteLength(JSON.stringify({ type: "send", chatId, text: original })) > 16 * 1024);
 
   const sent = await alice.req("send", { chatId, text: original });

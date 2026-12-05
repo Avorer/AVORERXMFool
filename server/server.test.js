@@ -1490,7 +1490,7 @@ test("пересылка копирует сообщения с исходным
     "Первое сообщение", "Второе сообщение"
   ]);
   assert.deepStrictEqual(forwarded.messages[0].forwardedFrom, {
-    login: "bob", chatName: "bob"
+    login: "bob", chatName: "Личный чат"
   });
   assert.strictEqual(forwarded.messages[0].from, "alice");
 
@@ -1585,5 +1585,27 @@ test("CLI публикует новость в Инфо канал через т
     check.close();
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("пересылка: не больше 50 сообщений за окно", async t => {
+  const { url, db } = await setup(t);
+  const alice = await signIn(url, "alice");
+  const dm = await alice.req("openDm", { login: "bob" });
+  const insert = db.prepare("INSERT INTO messages (chat_id, sender_id, text, created_at) VALUES (?, NULL, 'x', 1)");
+  const ids = Array.from({ length: 30 }, () => Number(insert.run(dm.chat.id).lastInsertRowid));
+  const favorites = (await alice.req("dialogs")).dialogs.find(chat => chat.type === "favorites");
+  const forward = () => alice.req("forwardMessages", {
+    sourceChatId: dm.chat.id, targetChatId: favorites.id, messageIds: ids
+  });
+  assert.ok((await forward()).ok);
+  assert.strictEqual((await forward()).ok, false);
+});
+
+test("нельзя создать группу с названием системного чата", async t => {
+  const { url } = await setup(t);
+  const alice = await signIn(url, "alice");
+  for (const name of ["Инфо канал", "ИНФОРМАЦИОННЫЙ   КАНАЛ", "Избранные", "избранное"]) {
+    assert.strictEqual((await alice.req("createGroup", { name })).ok, false, name);
   }
 });

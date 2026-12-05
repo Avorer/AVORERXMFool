@@ -53,10 +53,10 @@ async function main() {
     if (text.length > 2000) throw new Error("Новость длиннее 2000 символов.");
     const channel = db.prepare(`SELECT c.id FROM chats c
       JOIN system_chats sc ON sc.chat_id = c.id WHERE sc.kind = 'info'`).get();
-    if (!channel) throw new Error("Инфо канал не найден.");
+    if (!channel) throw new Error("Информационный канал не найден.");
     db.prepare("INSERT INTO messages (chat_id, sender_id, text, created_at) VALUES (?, NULL, ?, ?)")
       .run(channel.id, text, Date.now());
-    console.log("Новость опубликована в Инфо канале.");
+    console.log("Новость опубликована в Информационном канале.");
   } else if (action === "list") {
     const users = db.prepare("SELECT login FROM users ORDER BY login").all();
     console.log(users.length ? users.map(u => u.login).join("\n") : "Пользователей пока нет.");

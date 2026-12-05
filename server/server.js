@@ -14,6 +14,8 @@ const { createPushService } = require("./push");
 const SESSION_MS = 30 * 24 * 3600 * 1000;
 const PAGE = 50;
 const TEXT_MAX = 2000;
+const FORWARD_MAX = 50;
+const RESERVED_GROUP_NAMES = new Set(["информационный канал", "инфо канал", "избранные", "избранное"]);
 const FAIL_WINDOW = 5 * 60 * 1000;
 const WEB = path.join(__dirname, "..", "docs");
 const TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".wav": "audio/wav", ".txt": "text/plain; charset=utf-8" };
@@ -396,7 +398,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
   function describe(me, chat) {
     if (chat.systemKind === "info") {
       return {
-        id: chat.id, type: "info", name: "Инфо канал",
+        id: chat.id, type: "info", name: "Информационный канал",
         canSend: false, canForwardTo: false, notificationsEnabled: false
       };
     }
@@ -665,6 +667,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       const name = String(data.name ?? "").replace(/[\p{Cc}\p{Cf}]/gu, "").replace(/\s+/g, " ").trim();
       if (name.length < 1 || name.length > 32) throw new Fail("Название группы: от 1 до 32 символов.");
       const key = name.toLowerCase();
+      if (RESERVED_GROUP_NAMES.has(key)) throw new Fail("Это название занято системным чатом.");
       if (sql("SELECT 1 FROM chats WHERE name_key = ?").get(key)) throw new Fail("Такое название уже занято.");
       const id = Number(sql("INSERT INTO chats (type, name, name_key) VALUES ('group', ?, ?)").run(name, key).lastInsertRowid);
       sql("INSERT INTO members (chat_id, user_id) VALUES (?, ?)").run(id, me.id);
@@ -863,7 +866,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     deleteMessage(ws, me, data) {
       const chat = myChat(me, data.chatId);
       if (chat.systemKind === "info") {
-        throw new Fail("Инфо канал доступен только для чтения.", "read_only");
+        throw new Fail("Информационный канал доступен только для чтения.", "read_only");
       }
       const messageId = data.messageId;
 
@@ -899,7 +902,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     send(ws, me, data) {
       const chat = myChat(me, data.chatId);
       if (chat.systemKind === "info") {
-        throw new Fail("Инфо канал доступен только для чтения.", "read_only");
+        throw new Fail("Информационный канал доступен только для чтения.", "read_only");
       }
       const text = typeof data.text === "string" ? data.text.trim() : "";
       if (!text) throw new Fail("Пустое сообщение.");
@@ -932,24 +935,30 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       const source = myChat(me, data.sourceChatId);
       const target = myChat(me, data.targetChatId);
       if (source.systemKind === "info") {
-        throw new Fail("Нельзя пересылать сообщения из Инфо канала.", "forward_forbidden");
+        throw new Fail("Нельзя пересылать сообщения из Информационного канала.", "forward_forbidden");
       }
       if (target.systemKind === "info") {
-        throw new Fail("Инфо канал нельзя выбирать получателем.", "forward_forbidden");
+        throw new Fail("Информационный канал нельзя выбирать получателем.", "forward_forbidden");
       }
       if (source.id === target.id) {
         throw new Fail("Выбери другой чат для пересылки.", "invalid_target");
       }
       if (!Array.isArray(data.messageIds) || data.messageIds.length < 1 ||
-          data.messageIds.length > 50 ||
+          data.messageIds.length > FORWARD_MAX ||
           data.messageIds.some(id => !Number.isSafeInteger(id) || id < 1) ||
           new Set(data.messageIds).size !== data.messageIds.length) {
         throw new Fail("Некорректный список сообщений для пересылки.", "invalid_messages");
       }
 
-      ws.sent = (ws.sent || []).filter(time => Date.now() - time < 5000);
-      if (ws.sent.length >= 10) throw new Fail("Слишком часто. Подожди пару секунд.");
-      ws.sent.push(Date.now());
+      const now = Date.now();
+      ws.sent = (ws.sent || []).filter(time => now - time < 5000);
+      // каждое пересланное сообщение идёт в счёт: не больше FORWARD_MAX за 5 секунд
+      ws.forwarded = (ws.forwarded || []).filter(time => now - time < 5000);
+      if (ws.sent.length >= 10 || ws.forwarded.length + data.messageIds.length > FORWARD_MAX) {
+        throw new Fail("Слишком часто. Подожди пару секунд.");
+      }
+      ws.sent.push(now);
+      for (let i = 0; i < data.messageIds.length; i++) ws.forwarded.push(now);
 
       const placeholders = data.messageIds.map(() => "?").join(",");
       const originals = sql(MESSAGE + ` WHERE m.chat_id = ? AND m.id IN (${placeholders}) ORDER BY m.id`)
@@ -958,7 +967,9 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         throw new Fail("Одно или несколько сообщений уже недоступны.", "message_not_found");
       }
 
-      const sourceName = describe(me, source).name;
+      // имя личного диалога — это логин собеседника, получателю пересылки его не показываем
+      const sourceName = source.type === "dm" && !source.systemKind
+        ? "Личный чат" : describe(me, source).name;
       const created = [];
       db.exec("BEGIN IMMEDIATE");
       try {
@@ -1204,7 +1215,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         type: "message",
         message: withReadReceipts(row),
         chat: {
-          id: infoChatId, type: "info", name: "Инфо канал",
+          id: infoChatId, type: "info", name: "Информационный канал",
           canSend: false, canForwardTo: false, notificationsEnabled: false
         }
       });

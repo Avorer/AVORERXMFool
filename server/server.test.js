@@ -1448,8 +1448,8 @@ test("системные чаты создаются один раз, прива
   ).run(info.id, "Серверная публикация", Date.now());
   assert.strictEqual(
     (await alice.req("dialogs")).dialogs.find(chat => chat.type === "info").unread,
-    0,
-    "Инфо канал не должен создавать счётчик уведомлений."
+    1,
+    "Новая публикация должна увеличивать счётчик непрочитанных сообщений."
   );
   const deniedDelete = await alice.req("deleteMessage", {
     chatId: info.id, messageId: Number(inserted.lastInsertRowid)
@@ -1459,6 +1459,11 @@ test("системные чаты создаются один раз, прива
   const opened = await alice.req("open", { chatId: info.id });
   assert.strictEqual(opened.chat.type, "info");
   assert.strictEqual(opened.messages[0].text, "Серверная публикация");
+  assert.strictEqual(
+    (await alice.req("dialogs")).dialogs.find(chat => chat.type === "info").unread,
+    0,
+    "После открытия Инфо канала счётчик должен обнуляться."
+  );
   await new Promise(resolve => setTimeout(resolve, 1100));
   assert.ok(bob.events.some(event =>
     event.type === "message" && event.message.text === "Серверная публикация"

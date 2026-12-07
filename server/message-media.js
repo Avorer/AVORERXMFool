@@ -60,7 +60,8 @@ function createMessageMediaHandler({db,mediaDir,allowedOrigins=[],resolveSession
   return async function handle(req,res,url) {
     const upload=url.pathname==="/media/upload";
     const match=/^\/media\/file\/(\d+)$/.exec(url.pathname);
-    if (!upload && !match) return false;
+    const accessMatch=/^\\/media\\/file\\/(\\d+)\\/access$/.exec(url.pathname);
+    if (!upload && !match && !accessMatch) return false;
     const origin=req.headers.origin||"", cors={};
     if(origin && allowedOrigins.includes(origin)){cors["Access-Control-Allow-Origin"]=origin;cors["Access-Control-Allow-Methods"]="GET, HEAD, POST, OPTIONS";cors["Access-Control-Allow-Headers"]="Authorization, Content-Type";cors.Vary="Origin";}
     else if(origin){json(res,403,{ok:false,code:"origin_forbidden",error:"Источник запроса запрещён."});return true;}

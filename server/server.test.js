@@ -1609,3 +1609,29 @@ test("нельзя создать группу с названием систе�
     assert.strictEqual((await alice.req("createGroup", { name })).ok, false, name);
   }
 });
+
+test("resume продлевает сеанс, а истёкший сеанс по-прежнему отклоняется", async t => {
+  const { db, url } = await setup(t);
+  const a = await signIn(url, "alice");
+  const hashOf = () => db.prepare("SELECT expires_at FROM sessions WHERE user_id = (SELECT id FROM users WHERE login = 'alice')").get().expires_at;
+  const MONTH = 30 * 24 * 3600 * 1000;
+
+  // сеанс почти истёк: вход по сохранённому токену должен продлить его на полный срок
+  db.prepare("UPDATE sessions SET expires_at = ?").run(Date.now() + 2 * 24 * 3600 * 1000);
+  const again = await client(url);
+  assert.ok((await again.req("resume", { token: a.token })).ok);
+  assert.ok(hashOf() > Date.now() + MONTH - 60 * 1000, "срок должен вырасти до ~30 дней");
+
+  // свежий сеанс лишний раз не переписывается
+  const before = hashOf();
+  const third = await client(url);
+  assert.ok((await third.req("resume", { token: a.token })).ok);
+  assert.strictEqual(hashOf(), before);
+
+  // уже истёкший сеанс не оживает
+  db.prepare("UPDATE sessions SET expires_at = ?").run(Date.now() - 1000);
+  const late = await client(url);
+  const reply = await late.req("resume", { token: a.token });
+  assert.ok(!reply.ok);
+  assert.strictEqual(reply.code, "auth");
+});

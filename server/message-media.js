@@ -49,7 +49,7 @@ function createMessageMediaHandler({db,mediaDir,allowedOrigins=[],resolveSession
   function verifyAccess(token,id) {
     if(typeof token!=="string" || token.length>160) return null;
     const parts=token.split(".");
-    if(parts.length!==3 || !/^\\d+$/.test(parts[0]) || !/^\\d+$/.test(parts[1]) || !/^[A-Za-z0-9_-]{43}$/.test(parts[2])) return null;
+    if(parts.length!==3 || !/^\d+$/.test(parts[0]) || !/^\d+$/.test(parts[1]) || !/^[A-Za-z0-9_-]{43}$/.test(parts[2])) return null;
     const userId=Number(parts[0]), expires=Number(parts[1]);
     if(!Number.isSafeInteger(userId) || userId<1 || !Number.isSafeInteger(expires) || expires<=Date.now()) return null;
     const expected=crypto.createHmac("sha256",accessSecret).update(id+":"+userId+":"+expires).digest();

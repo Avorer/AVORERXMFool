@@ -1635,3 +1635,37 @@ test("resume продлевает сеанс, а истёкший сеанс п�
   assert.ok(!reply.ok);
   assert.strictEqual(reply.code, "auth");
 });
+
+test("пересылка переносит фото и видео, а удаление оригинала их не ломает", async t => {
+  const { url, db } = await setup(t);
+  const alice = await signIn(url, "alice");
+  const bob = await signIn(url, "bob");
+  const dm = await alice.req("openDm", { login: "bob" });
+  const favorites = (await alice.req("dialogs")).dialogs.find(chat => chat.type === "favorites");
+  const bobId = db.prepare("SELECT id FROM users WHERE login = 'bob'").get().id;
+  const now = Date.now();
+
+  // фото без текста и фото с подписью от bob
+  const media = db.prepare(`INSERT INTO media_files (owner_id, storage_key, original_name, media_type, mime_type, size_bytes, status, created_at, updated_at)
+    VALUES (?, ?, 'a.png', 'image', 'image/png', 10, 'ready', ?, ?)`);
+  const m1 = Number(media.run(bobId, "k1", now, now).lastInsertRowid), m2 = Number(media.run(bobId, "k2", now, now).lastInsertRowid);
+  const msg = db.prepare("INSERT INTO messages (chat_id, sender_id, text, created_at) VALUES (?, ?, ?, ?)");
+  const only = Number(msg.run(dm.chat.id, bobId, "", now).lastInsertRowid);
+  const withText = Number(msg.run(dm.chat.id, bobId, "Подпись", now + 1).lastInsertRowid);
+  const link = db.prepare("INSERT INTO message_attachments (message_id, media_id, position, created_at) VALUES (?, ?, ?, ?)");
+  link.run(only, m1, 0, now); link.run(withText, m2, 0, now);
+
+  const forwarded = await alice.req("forwardMessages", { sourceChatId: dm.chat.id, messageIds: [only, withText], targetChatId: favorites.id });
+  assert.ok(forwarded.ok, forwarded.error);
+  assert.deepStrictEqual(forwarded.messages.map(m => m.attachments.map(a => a.id)), [[m1], [m2]]);
+  assert.strictEqual(forwarded.messages[1].text, "Подпись");
+
+  // в истории чата пересланные сообщения тоже с вложениями
+  const history = await alice.req("history", { chatId: favorites.id });
+  assert.ok(history.messages.every(m => m.attachments.length === 1));
+
+  // bob удаляет оригинал: пересланная копия остаётся с файлом
+  assert.ok((await bob.req("deleteMessage", { chatId: dm.chat.id, messageId: only })).ok);
+  assert.strictEqual(db.prepare("SELECT COUNT(*) AS n FROM message_attachments WHERE media_id = ?").get(m1).n, 1);
+  assert.ok(db.prepare("SELECT 1 FROM media_files WHERE id = ?").get(m1));
+});

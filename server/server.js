@@ -290,6 +290,14 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
   /* ---------- HTTP: аватарки, проверка живости и локальный просмотр сайта ---------- */
   const mediaHandler = createMediaHandler({
     db, mediaDir, allowedOrigins,
+    onGroupAvatarChanged(chatId) {
+      const row = sql("SELECT id, name FROM chats WHERE id = ?").get(chatId);
+      if (!row) return;
+      for (const userId of memberIds(chatId)) sendToUsers([userId], {
+        type: "group_updated", chatId,
+        chat: groupSummary({ ...row, type: "group" }, { id: userId })
+      });
+    },
     resolveSession(token) {
       if (typeof token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
       return sql(`SELECT u.id, u.login FROM sessions s JOIN users u ON u.id = s.user_id
@@ -427,10 +435,46 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     return chat;
   }
 
+  function groupRole(chatId, userId) {
+    return sql("SELECT role FROM group_roles WHERE chat_id = ? AND user_id = ?").get(chatId, userId)?.role || "member";
+  }
+  function requireGroupAdmin(chat, me) {
+    const role = groupRole(chat.id, me.id);
+    if (role !== "owner" && role !== "admin") throw new Fail("Недостаточно прав для управления группой.", "forbidden");
+    return role;
+  }
+  function requireGroupManager(chat, me) {
+    const role = groupRole(chat.id, me.id);
+    if (!["owner", "admin", "moderator"].includes(role)) throw new Fail("Недостаточно прав для этого действия.", "forbidden");
+    return role;
+  }
+  function requireCanSend(chat, me) {
+    if (chat.type !== "group" || chat.systemKind) return;
+    const settings = sql("SELECT admins_only FROM group_settings WHERE chat_id = ?").get(chat.id);
+    if (settings?.admins_only && !["owner", "admin", "moderator"].includes(groupRole(chat.id, me.id))) {
+      throw new Fail("В этой группе писать могут только администраторы и модераторы.", "admins_only");
+    }
+  }
+  function groupSummary(chat, me) {
+    const role = groupRole(chat.id, me.id);
+    const settings = sql("SELECT admins_only FROM group_settings WHERE chat_id = ?").get(chat.id);
+    const avatar = sql("SELECT media_id FROM group_avatars WHERE chat_id = ?").get(chat.id);
+    return { id: chat.id, type: "group", name: chat.name, role,
+      adminsOnly: !!settings?.admins_only,
+      avatarUrl: avatar ? "/media/group-avatar/" + chat.id + "?v=" + avatar.media_id : null };
+  }
+  function notifyGroupUpdated(chatId) {
+    const row = sql("SELECT id, name FROM chats WHERE id = ?").get(chatId);
+    if (!row) return;
+    for (const userId of memberIds(chatId)) sendToUsers([userId], {
+      type: "group_updated", chatId,
+      chat: groupSummary({ ...row, type: "group" }, { id: userId })
+    });
+  }
   function myGroup(me, chatId) {
     const chat = myChat(me, chatId);
     if (chat.type !== "group" || chat.systemKind) throw new Fail("Это не группа.");
-    return chat;
+    return { ...chat, role: groupRole(chat.id, me.id) };
   }
 
   function describe(me, chat) {
@@ -446,7 +490,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         canSend: true, canForwardTo: true, notificationsEnabled: true
       };
     }
-    if (chat.type === "group") return { id: chat.id, type: "group", name: chat.name };
+    if (chat.type === "group") return groupSummary(chat, me);
     const peer = sql("SELECT u.login FROM members m JOIN users u ON u.id = m.user_id WHERE m.chat_id = ? AND m.user_id != ?").get(chat.id, me.id);
     return { id: chat.id, type: "dm", name: peer ? peer.login : "удалён" };
   }
@@ -502,6 +546,8 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     const { forwardedFromLogin, forwardedFromChatName, ...publicMessage } = message;
     return {
       ...publicMessage,
+      ...(message.senderId && sql("SELECT 1 FROM chats WHERE id = ? AND type = 'group'").get(message.chatId)
+        ? { senderRole: groupRole(message.chatId, message.senderId) } : {}),
       ...(forwardedFromLogin ? {
         forwardedFrom: {
           login: forwardedFromLogin,
@@ -713,7 +759,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     },
 
     groups(ws, me) {
-      return { groups: sql(`SELECT c.id, c.name,
+      const rows = sql(`SELECT c.id, c.name,
         (SELECT COUNT(*) FROM members x WHERE x.chat_id = c.id) AS count,
         (SELECT COUNT(*) FROM messages msg WHERE msg.chat_id = c.id AND msg.sender_id != ?
           AND msg.id > COALESCE((SELECT last_read_message_id FROM chat_reads
@@ -724,7 +770,10 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         FROM chats c JOIN members m ON m.chat_id = c.id
         WHERE m.user_id = ? AND c.type = 'group'
           AND NOT EXISTS (SELECT 1 FROM system_chats sc WHERE sc.chat_id = c.id)
-        ORDER BY c.name_key`).all(me.id, me.id, me.id) };
+        ORDER BY c.name_key`).all(me.id, me.id, me.id);
+      return { groups: rows.map(row => ({ ...groupSummary({ id: row.id, type: "group", name: row.name }, me),
+        count: row.count, unread: row.unread, lastMessageId: row.lastMessageId,
+        lastMessageAt: row.lastMessageAt, lastMessage: row.lastMessage })) };
     },
 
     createGroup(ws, me, data) {
@@ -734,9 +783,12 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       if (RESERVED_GROUP_NAMES.has(key)) throw new Fail("Это название занято системным чатом.");
       if (sql("SELECT 1 FROM chats WHERE name_key = ?").get(key)) throw new Fail("Такое название уже занято.");
       const id = Number(sql("INSERT INTO chats (type, name, name_key) VALUES ('group', ?, ?)").run(name, key).lastInsertRowid);
+      const now = Date.now();
       sql("INSERT INTO members (chat_id, user_id) VALUES (?, ?)").run(id, me.id);
       sql("INSERT INTO chat_reads (chat_id, user_id, last_read_message_id) VALUES (?, ?, 0)").run(id, me.id);
-      return { chat: { id, type: "group", name }, messages: [], more: false };
+      sql("INSERT INTO group_settings (chat_id, admins_only, updated_at) VALUES (?, 0, ?)").run(id, now);
+      sql("INSERT INTO group_roles (chat_id, user_id, role, created_at) VALUES (?, ?, 'owner', ?)").run(id, me.id, now);
+      return { chat: groupSummary({ id, type: "group", name }, me), messages: [], more: false };
     },
 
     openGroup(ws, me, data) {
@@ -771,6 +823,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
 
     createInvite(ws, me, data) {
       const chat = myGroup(me, data.chatId);
+      requireGroupManager(chat, me);
       const hours = data.expiresInHours;
       const maxUses = data.maxUses;
 
@@ -802,6 +855,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
 
     listInvites(ws, me, data) {
       const chat = myGroup(me, data.chatId);
+      requireGroupAdmin(chat, me);
       const now = Date.now();
       const rows = sql(`SELECT id, created_at AS createdAt, expires_at AS expiresAt,
         max_uses AS maxUses, uses_count AS usesCount, revoked_at AS revokedAt
@@ -817,6 +871,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
 
     revokeInvite(ws, me, data) {
       const chat = myGroup(me, data.chatId);
+      requireGroupAdmin(chat, me);
       const id = Number(data.inviteId);
       if (!Number.isSafeInteger(id) || id < 1) throw new Fail("Некорректный идентификатор ссылки.");
       const result = sql(`UPDATE group_invites SET revoked_at = ?
@@ -882,36 +937,117 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
 
     invite(ws, me, data) {
       const chat = myGroup(me, data.chatId);
+      requireGroupManager(chat, me);
       const user = findUser(data.login);
       if (memberIds(chat.id).includes(user.id)) throw new Fail(user.login + " уже в группе.");
       sql("INSERT INTO members (chat_id, user_id) VALUES (?, ?)").run(chat.id, user.id);
       const last = sql("SELECT COALESCE(MAX(id), 0) AS id FROM messages WHERE chat_id = ?").get(chat.id).id;
       sql("INSERT INTO chat_reads (chat_id, user_id, last_read_message_id) VALUES (?, ?, ?)")
         .run(chat.id, user.id, last);
-      sendToUsers([user.id], { type: "invited", chat: describe(me, chat), by: me.login });
+      sendToUsers([user.id], { type: "invited", chat: describe({ id: user.id }, chat), by: me.login });
       sendToUsers(memberIds(chat.id).filter(id => id !== user.id), { type: "group_event", chatId: chat.id, chat: chat.name, text: me.login + " пригласил " + user.login }, ws);
       return { login: user.login };
+    },
+
+    setGroupRole(ws, me, data) {
+      const chat = myGroup(me, data.chatId), actorRole = requireGroupAdmin(chat, me);
+      const user = findUser(data.login);
+      if (!memberIds(chat.id).includes(user.id)) throw new Fail("Участник не найден.", "member_not_found");
+      if (groupRole(chat.id, user.id) === "owner") throw new Fail("Роль владельца нельзя изменить этим способом.");
+      const role = data.role, targetRole = groupRole(chat.id, user.id);
+      if (!["admin", "moderator", "member"].includes(role)) throw new Fail("Неизвестная роль.");
+      if (actorRole === "admin" && (role === "admin" || targetRole === "admin")) throw new Fail("Назначать администраторов может только владелец.", "forbidden");
+      if (role === "member") sql("DELETE FROM group_roles WHERE chat_id = ? AND user_id = ?").run(chat.id, user.id);
+      else sql("INSERT INTO group_roles (chat_id, user_id, role, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(chat_id,user_id) DO UPDATE SET role=excluded.role, created_at=excluded.created_at").run(chat.id, user.id, role, Date.now());
+      notifyGroupUpdated(chat.id);
+      return { login: user.login, role };
+    },
+
+    updateGroupSettings(ws, me, data) {
+      const chat = myGroup(me, data.chatId);
+      requireGroupAdmin(chat, me);
+      if (typeof data.adminsOnly !== "boolean") throw new Fail("Укажи режим отправки сообщений.");
+      sql("UPDATE group_settings SET admins_only = ?, updated_at = ? WHERE chat_id = ?").run(data.adminsOnly ? 1 : 0, Date.now(), chat.id);
+      notifyGroupUpdated(chat.id);
+      return { adminsOnly: data.adminsOnly };
+    },
+
+    removeGroupMember(ws, me, data) {
+      const chat = myGroup(me, data.chatId), actorRole = requireGroupAdmin(chat, me);
+      const user = findUser(data.login);
+      if (user.id === me.id) throw new Fail("Для выхода используй команду выхода из группы.");
+      if (!memberIds(chat.id).includes(user.id)) throw new Fail("Участник не найден.", "member_not_found");
+      const targetRole = groupRole(chat.id, user.id);
+      if (targetRole === "owner" || (actorRole === "admin" && targetRole === "admin")) throw new Fail("Нельзя удалить этого участника.", "forbidden");
+      sql("DELETE FROM members WHERE chat_id = ? AND user_id = ?").run(chat.id, user.id);
+      sql("DELETE FROM group_roles WHERE chat_id = ? AND user_id = ?").run(chat.id, user.id);
+      sql("DELETE FROM chat_reads WHERE chat_id = ? AND user_id = ?").run(chat.id, user.id);
+      sendToUsers([user.id], { type: "left", chatId: chat.id, chat: chat.name, removed: true });
+      sendToUsers(memberIds(chat.id), { type: "group_event", chatId: chat.id, chat: chat.name, text: me.login + " удалил " + user.login + " из группы" });
+      notifyGroupUpdated(chat.id);
+      return { login: user.login, removed: true };
+    },
+
+    transferGroupOwnership(ws, me, data) {
+      const chat = myGroup(me, data.chatId);
+      if (chat.role !== "owner") throw new Fail("Передать владельца может только текущий владелец.", "forbidden");
+      const user = findUser(data.login);
+      if (user.id === me.id || !memberIds(chat.id).includes(user.id)) throw new Fail("Новый владелец должен быть другим участником группы.");
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        sql("DELETE FROM group_roles WHERE chat_id = ? AND user_id = ?").run(chat.id, user.id);
+        sql("INSERT INTO group_roles (chat_id, user_id, role, created_at) VALUES (?, ?, 'owner', ?) ON CONFLICT(chat_id,user_id) DO UPDATE SET role='owner', created_at=excluded.created_at").run(chat.id, user.id, Date.now());
+        sql("INSERT INTO group_roles (chat_id, user_id, role, created_at) VALUES (?, ?, 'admin', ?) ON CONFLICT(chat_id,user_id) DO UPDATE SET role='admin', created_at=excluded.created_at").run(chat.id, me.id, Date.now());
+        db.exec("COMMIT");
+      } catch (error) { db.exec("ROLLBACK"); throw error; }
+      notifyGroupUpdated(chat.id);
+      return { owner: user.login };
+    },
+
+    renameGroup(ws, me, data) {
+      const chat = myGroup(me, data.chatId);
+      requireGroupAdmin(chat, me);
+      const name = String(data.name ?? "").replace(/[\u0000-\u001f\u007f]/g, "").replace(/\s+/g, " ").trim();
+      if (name.length < 1 || name.length > 32) throw new Fail("Название группы: от 1 до 32 символов.");
+      const key = name.toLowerCase();
+      if (RESERVED_GROUP_NAMES.has(key)) throw new Fail("Это название занято системным чатом.");
+      if (sql("SELECT 1 FROM chats WHERE name_key = ? AND id != ?").get(key, chat.id)) throw new Fail("Такое название уже занято.");
+      sql("UPDATE chats SET name = ?, name_key = ? WHERE id = ?").run(name, key, chat.id);
+      notifyGroupUpdated(chat.id);
+      return { name };
     },
 
     members(ws, me, data) {
       const chat = myGroup(me, data.chatId);
       const online = onlineIds();
-      const rows = sql("SELECT u.id, u.login, u.last_seen FROM members m JOIN users u ON u.id = m.user_id WHERE m.chat_id = ? ORDER BY u.login").all(chat.id);
-      return { name: chat.name, members: rows.map(u => ({
-        login: u.login,
-        online: online.has(u.id),
-        lastSeen: u.last_seen ?? null
-      })) };
+      const rows = sql("SELECT u.id, u.login, u.last_seen FROM members m JOIN users u ON u.id = m.user_id WHERE m.chat_id = ? ORDER BY CASE (SELECT role FROM group_roles gr WHERE gr.chat_id=m.chat_id AND gr.user_id=m.user_id) WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 WHEN 'moderator' THEN 2 ELSE 3 END, u.login").all(chat.id);
+      return { name: chat.name, adminsOnly: !!sql("SELECT admins_only FROM group_settings WHERE chat_id = ?").get(chat.id)?.admins_only,
+        members: rows.map(u => ({ login: u.login, role: groupRole(chat.id, u.id),
+          online: online.has(u.id), lastSeen: u.last_seen ?? null })) };
     },
 
     leave(ws, me, data) {
       const chat = myGroup(me, data.chatId);
+      const wasOwner = chat.role === "owner";
       sql("DELETE FROM members WHERE chat_id = ? AND user_id = ?").run(chat.id, me.id);
+      sql("DELETE FROM group_roles WHERE chat_id = ? AND user_id = ?").run(chat.id, me.id);
+      sql("DELETE FROM chat_reads WHERE chat_id = ? AND user_id = ?").run(chat.id, me.id);
       const rest = memberIds(chat.id);
       if (!rest.length) {
         const mediaRows = chatMediaRows(chat.id);
         sql("DELETE FROM chats WHERE id = ?").run(chat.id);
         cleanupUnusedMessageMedia(mediaRows);
+      } else if (wasOwner) {
+        const successor = sql(`SELECT m.user_id FROM members m
+          LEFT JOIN group_roles gr ON gr.chat_id = m.chat_id AND gr.user_id = m.user_id
+          WHERE m.chat_id = ?
+          ORDER BY CASE gr.role WHEN 'admin' THEN 0 WHEN 'moderator' THEN 1 ELSE 2 END, m.user_id
+          LIMIT 1`).get(chat.id);
+        sql(`INSERT INTO group_roles (chat_id, user_id, role, created_at)
+          VALUES (?, ?, 'owner', ?)
+          ON CONFLICT(chat_id, user_id) DO UPDATE SET role='owner', created_at=excluded.created_at`)
+          .run(chat.id, successor.user_id, Date.now());
+        notifyGroupUpdated(chat.id);
       }
       sendToUsers(rest, { type: "group_event", chatId: chat.id, chat: chat.name, text: me.login + " покинул группу" });
       sendToUsers([me.id], { type: "left", chatId: chat.id, chat: chat.name }, ws); // другие вкладки
@@ -976,6 +1112,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       if (chat.systemKind === "info") {
         throw new Fail("Информационный канал доступен только для чтения.", "read_only");
       }
+      requireCanSend(chat, me);
       const text = typeof data.text === "string" ? data.text.trim() : "";
       const attachmentIds = data.attachmentIds === undefined ? [] : data.attachmentIds;
       if (!Array.isArray(attachmentIds) || attachmentIds.length > 10 || attachmentIds.some(id => !Number.isSafeInteger(id) || id < 1) || new Set(attachmentIds).size !== attachmentIds.length) throw new Fail("Некорректный список вложений.");
@@ -1078,6 +1215,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     forwardMessages(ws, me, data) {
       const source = myChat(me, data.sourceChatId);
       const target = myChat(me, data.targetChatId);
+      requireCanSend(target, me);
       if (source.systemKind === "info") {
         throw new Fail("Нельзя пересылать сообщения из Информационного канала.", "forward_forbidden");
       }

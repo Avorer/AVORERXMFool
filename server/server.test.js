@@ -1669,3 +1669,39 @@ test("пересылка переносит фото и видео, а удал�
   assert.strictEqual(db.prepare("SELECT COUNT(*) AS n FROM message_attachments WHERE media_id = ?").get(m1).n, 1);
   assert.ok(db.prepare("SELECT 1 FROM media_files WHERE id = ?").get(m1));
 });
+
+
+test("роли группы, настройки, ограничения отправки и передача владельца", async t => {
+  const { url } = await setup(t);
+  const alice = await signIn(url, "alice"), bob = await signIn(url, "bob"), carol = await signIn(url, "carol");
+  const made = await alice.req("createGroup", { name: "Права группы" }), chatId = made.chat.id;
+  assert.equal(made.chat.role, "owner");
+  assert.ok((await alice.req("invite", { chatId, login: "bob" })).ok);
+  assert.ok((await alice.req("invite", { chatId, login: "carol" })).ok);
+  assert.equal((await bob.req("invite", { chatId, login: "carol" })).ok, false);
+  assert.ok((await alice.req("setGroupRole", { chatId, login: "bob", role: "moderator" })).ok);
+  assert.equal((await bob.req("updateGroupSettings", { chatId, adminsOnly: true })).code, "forbidden");
+  assert.ok((await alice.req("updateGroupSettings", { chatId, adminsOnly: true })).ok);
+  assert.equal((await carol.req("send", { chatId, text: "обычное сообщение" })).code, "admins_only");
+  assert.ok((await bob.req("send", { chatId, text: "сообщение модератора" })).ok);
+  const history = await alice.req("history", { chatId });
+  assert.equal(history.messages.at(-1).senderRole, "moderator");
+  const members = await carol.req("members", { chatId });
+  assert.equal(members.members.find(x => x.login === "alice").role, "owner");
+  assert.equal(members.members.find(x => x.login === "bob").role, "moderator");
+  assert.equal(members.members.find(x => x.login === "carol").role, "member");
+  assert.ok((await alice.req("setGroupRole", { chatId, login: "bob", role: "admin" })).ok);
+  assert.equal((await bob.req("setGroupRole", { chatId, login: "carol", role: "admin" })).code, "forbidden");
+  assert.ok((await bob.req("setGroupRole", { chatId, login: "carol", role: "moderator" })).ok);
+  assert.ok((await alice.req("transferGroupOwnership", { chatId, login: "bob" })).ok);
+  assert.ok((await alice.req("leave", { chatId })).ok);
+  assert.ok((await bob.req("updateGroupSettings", { chatId, adminsOnly: false })).ok);
+  assert.ok((await bob.req("removeGroupMember", { chatId, login: "carol" })).ok);
+  assert.equal((await carol.req("send", { chatId, text: "после удаления" })).code, "no_chat");
+
+  const second = await alice.req("createGroup", { name: "Автопередача владельца" });
+  assert.ok((await alice.req("invite", { chatId: second.chat.id, login: "bob" })).ok);
+  assert.ok((await alice.req("leave", { chatId: second.chat.id })).ok);
+  const bobGroups = await bob.req("groups");
+  assert.equal(bobGroups.groups.find(group => group.id === second.chat.id).role, "owner");
+});

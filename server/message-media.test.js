@@ -35,13 +35,13 @@ async function setup(t) {
   const server=http.createServer(async(req,res)=>{if(!await handler(req,res,new URL(req.url,"http://localhost")))res.writeHead(404).end();});
   await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
   t.after(async()=>{await new Promise(resolve=>server.close(resolve));db.close();await fs.rm(dir,{recursive:true,force:true});});
-  const request=(url,options={})=>fetch("http://127.0.0.1:"+server.address().port+url,{...options,headers:{Origin:ORIGIN,...(options.headers||{}),Authorization:"Bearer "+token}});
+  const request=(url,options={})=>{const headers={Origin:ORIGIN,...(options.headers||{})};if(options.auth!==false)headers.Authorization="Bearer "+token;return fetch("http://127.0.0.1:"+server.address().port+url,{...options,headers});};
   return {db,user,peer,chat,request};
 }
 test("загрузка требует вход и сохраняет файл с закрытыми правами",async t=>{
   const {db,user,request}=await setup(t);
   const png=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p1sAAAAASUVORK5CYII=","base64");
-  const noAuth=await fetch("http://127.0.0.1:"+request.port+"/media/upload?type=image",{method:"POST",body:png});
+  const noAuth=await request("/media/upload?type=image",{method:"POST",body:png,auth:false});
   assert.equal(noAuth.status,401);
   const uploaded=await request("/media/upload?type=image",{method:"POST",body:png});
   assert.equal(uploaded.status,201);

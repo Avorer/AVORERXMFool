@@ -1007,7 +1007,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     renameGroup(ws, me, data) {
       const chat = myGroup(me, data.chatId);
       requireGroupAdmin(chat, me);
-      const name = String(data.name ?? "").replace(/[p{Cc}p{Cf}]/gu, "").replace(/s+/g, " ").trim();
+      const name = String(data.name ?? "").replace(/[\u0000-\u001f\u007f]/g, "").replace(/\s+/g, " ").trim();
       if (name.length < 1 || name.length > 32) throw new Fail("Название группы: от 1 до 32 символов.");
       const key = name.toLowerCase();
       if (RESERVED_GROUP_NAMES.has(key)) throw new Fail("Это название занято системным чатом.");

@@ -1126,9 +1126,13 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
               target.id, me.id, original.text, Date.now(),
               forwardedLogin, forwardedChatName
             );
-          const message = withReadReceipts(
-            sql(MESSAGE + " WHERE m.id = ?").get(Number(result.lastInsertRowid))
-          );
+          const newId = Number(result.lastInsertRowid);
+          // фото и видео пересылаются ссылкой на тот же файл: копия не занимает места, а файл не удалится, пока он нужен хоть одному сообщению
+          sql(`INSERT INTO message_attachments (message_id, media_id, position, created_at)
+               SELECT ?, a.media_id, a.position, ? FROM message_attachments a
+               JOIN media_files f ON f.id = a.media_id
+               WHERE a.message_id = ? AND f.status = 'ready'`).run(newId, Date.now(), original.id);
+          const message = withReadReceipts(sql(MESSAGE + " WHERE m.id = ?").get(newId));
           created.push(message);
         }
         db.exec("COMMIT");

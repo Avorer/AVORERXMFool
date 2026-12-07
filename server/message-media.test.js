@@ -60,7 +60,11 @@ test("файл нельзя скачать до привязки к сообще
   const downloaded=await request("/media/file/"+file.mediaId);
   assert.equal(downloaded.status,200);
   assert.equal(downloaded.headers.get("content-type"),"image/png");
-  const range=await request("/media/file/"+file.mediaId,{headers:{Range:"bytes=0-7"}});
+  const accessResponse=await request("/media/file/"+file.mediaId+"/access",{method:"POST"});
+  assert.equal(accessResponse.status,200);
+  const accessInfo=await accessResponse.json();
+  assert.ok(accessInfo.url.indexOf("/media/file/")===0);
+  const range=await request(accessInfo.url,{auth:false,headers:{Range:"bytes=0-7"}});
   assert.equal(range.status,206);
   assert.equal(range.headers.get("content-range"),"bytes 0-7/"+png.length);
   assert.equal((await range.arrayBuffer()).byteLength,8);

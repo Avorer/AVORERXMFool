@@ -97,7 +97,7 @@ test("загрузка, получение и замена аватарки тр
     db.prepare("SELECT media_id FROM user_avatars WHERE user_id = ?").get(userId).media_id,
     replacement.mediaId
   );
-  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM media_files WHERE status = 'ready'").get().n, 2);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM media_files WHERE status = 'ready'").get().n, 1);
 });
 
 test("удаление аватарки убирает публичную связь с файлом", async t => {

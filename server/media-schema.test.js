@@ -72,13 +72,13 @@ test("медиафайл, варианты, аватар и вложение с�
   ).run(messageId, mediaId, now);
 
   assert.deepStrictEqual(
-    db.prepare(`
+    { ...db.prepare(`
       SELECT u.login, f.media_type, f.mime_type, a.updated_at
       FROM user_avatars a
       JOIN users u ON u.id = a.user_id
       JOIN media_files f ON f.id = a.media_id
       WHERE a.user_id = ?
-    `).get(userId),
+    `).get(userId) },
     { login: "mediauser", media_type: "image", mime_type: "image/jpeg", updated_at: now }
   );
   assert.strictEqual(

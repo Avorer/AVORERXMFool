@@ -121,11 +121,12 @@ test("ограничения запрещают неверные типы, MIME,
     VALUES (?, 'valid/image', 'image', 'image/png', 100, ?, ?)
   `).run(userId, now, now).lastInsertRowid);
 
+  let variantNumber = 0;
   const addVariant = () => db.prepare(`
     INSERT INTO media_variants
       (media_id, variant_name, storage_key, mime_type, size_bytes, created_at)
     VALUES (?, 'thumbnail', ?, 'image/webp', 20, ?)
-  `).run(mediaId, "variant-" + Math.random(), now);
+  `).run(mediaId, "variant-" + (++variantNumber), now);
   addVariant();
   assert.throws(addVariant, /UNIQUE constraint failed/);
 });

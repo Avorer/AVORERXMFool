@@ -101,11 +101,12 @@ test("загрузка, получение и замена аватарки тр
 });
 
 test("удаление аватарки убирает публичную связь с файлом", async t => {
-  const { userId, request } = await setup(t);
+  const { db, userId, request } = await setup(t);
   await request("/media/avatar", { method: "POST", body: PNG });
   const removed = await request("/media/avatar", { method: "DELETE" });
   assert.equal(removed.status, 200);
   assert.equal((await removed.json()).deleted, true);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM media_files").get().n, 0);
   const missing = await request("/media/avatar/" + userId);
   assert.equal(missing.status, 404);
 });

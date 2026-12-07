@@ -448,6 +448,31 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
                    m.forwarded_from_chat_name AS forwardedFromChatName
                    FROM messages m LEFT JOIN users u ON u.id = m.sender_id`;
 
+  function cleanupUnusedMessageMedia(rows) {
+    if (!mediaDir || !rows || !rows.length) return;
+    const root = path.resolve(mediaDir) + path.sep;
+    for (const row of rows) {
+      if (sql("SELECT 1 FROM message_attachments WHERE media_id = ?").get(row.id) ||
+          sql("SELECT 1 FROM user_avatars WHERE media_id = ?").get(row.id)) continue;
+      const removed = sql("DELETE FROM media_files WHERE id = ?").run(row.id);
+      if (!removed.changes) continue;
+      const file = path.resolve(mediaDir, row.storage_key);
+      if (file.startsWith(root)) {
+        try { fs.unlinkSync(file); } catch (error) {
+          if (error.code !== "ENOENT") console.error("Не удалось удалить медиафайл:", error);
+        }
+      }
+    }
+  }
+
+  function messageMediaRows(messageId) {
+    return sql("SELECT f.id, f.storage_key FROM message_attachments a JOIN media_files f ON f.id = a.media_id WHERE a.message_id = ?").all(messageId);
+  }
+
+  function chatMediaRows(chatId) {
+    return sql("SELECT DISTINCT f.id, f.storage_key FROM message_attachments a JOIN messages m ON m.id = a.message_id JOIN media_files f ON f.id = a.media_id WHERE m.chat_id = ?").all(chatId);
+  }
+
   function withReadReceipts(message) {
     if (!message) return message;
 
@@ -874,7 +899,11 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       const chat = myGroup(me, data.chatId);
       sql("DELETE FROM members WHERE chat_id = ? AND user_id = ?").run(chat.id, me.id);
       const rest = memberIds(chat.id);
-      if (!rest.length) sql("DELETE FROM chats WHERE id = ?").run(chat.id);
+      if (!rest.length) {
+        const mediaRows = chatMediaRows(chat.id);
+        sql("DELETE FROM chats WHERE id = ?").run(chat.id);
+        cleanupUnusedMessageMedia(mediaRows);
+      }
       sendToUsers(rest, { type: "group_event", chatId: chat.id, chat: chat.name, text: me.login + " покинул группу" });
       sendToUsers([me.id], { type: "left", chatId: chat.id, chat: chat.name }, ws); // другие вкладки
       return { name: chat.name, deleted: !rest.length };
@@ -887,7 +916,9 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       const participants = memberIds(chat.id);
       if (participants.length !== 2) throw new Fail("Некорректный состав личного диалога.");
 
+      const mediaRows = chatMediaRows(chat.id);
       sql("DELETE FROM chats WHERE id = ?").run(chat.id);
+      cleanupUnusedMessageMedia(mediaRows);
       sendToUsers(participants, { type: "chat_deleted", chatId: chat.id });
 
       return { deleted: true, chatId: chat.id };
@@ -913,11 +944,13 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         throw new Fail("Можно удалять только свои сообщения.", "not_message_owner");
       }
 
+      const mediaRows = messageMediaRows(messageId);
       const deleted = sql(
         "DELETE FROM messages WHERE id = ? AND chat_id = ? AND sender_id = ?"
       ).run(messageId, chat.id, me.id);
 
       if (!deleted.changes) throw new Fail("Сообщение уже удалено.", "message_not_found");
+      cleanupUnusedMessageMedia(mediaRows);
 
       // Событие получают все активные соединения участников, включая другие вкладки автора.
       sendToUsers(memberIds(chat.id), {

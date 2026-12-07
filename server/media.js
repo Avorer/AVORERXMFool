@@ -4,12 +4,6 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 
 const AVATAR_MAX_BYTES = 5 * 1024 * 1024;
-const FORMATS = {
-  "image/jpeg": ".jpg",
-  "image/png": ".png",
-  "image/webp": ".webp"
-};
-
 class MediaError extends Error {
   constructor(message, status = 400, code = "media_error") {
     super(message);
@@ -28,7 +22,7 @@ function imageInfo(buffer) {
       buffer.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) &&
       buffer.toString("ascii", 12, 16) === "IHDR") {
     const width = buffer.readUInt32BE(16), height = buffer.readUInt32BE(20);
-    if (!width || !height || width > 12000 || height > 12000) {
+    if (!width || !height || width > 12000 || height > 12000 || width * height > 40000000) {
       throw new MediaError("Некорректные размеры изображения.", 400, "invalid_image");
     }
     return { mimeType: "image/png", extension: ".png", width, height };
@@ -50,7 +44,7 @@ function imageInfo(buffer) {
         if (length < 7) break;
         const height = buffer.readUInt16BE(offset + 3);
         const width = buffer.readUInt16BE(offset + 5);
-        if (!width || !height || width > 12000 || height > 12000) break;
+        if (!width || !height || width > 12000 || height > 12000 || width * height > 40000000) break;
         return { mimeType: "image/jpeg", extension: ".jpg", width, height };
       }
       offset += length;
@@ -73,7 +67,7 @@ function imageInfo(buffer) {
       width = 1 + (((buffer[22] & 0x3f) << 8) | buffer[21]);
       height = 1 + (((buffer[24] & 0x0f) << 10) | (buffer[23] << 2) | ((buffer[22] & 0xc0) >> 6));
     }
-    if (width && height && width <= 12000 && height <= 12000) {
+    if (width && height && width <= 12000 && height <= 12000 && width * height <= 40000000) {
       return { mimeType: "image/webp", extension: ".webp", width, height };
     }
     throw new MediaError("Повреждённое или неподдерживаемое WebP-изображение.", 400, "invalid_image");
@@ -161,8 +155,11 @@ function createMediaHandler({ db, mediaDir = process.env.XM_MEDIA_DIR || "", res
         await fs.writeFile(filePath, buffer, { flag: "wx", mode: 0o600 });
 
         let mediaId;
+        let previousFile = null;
         try {
           db.exec("BEGIN IMMEDIATE");
+          previousFile = sql(`SELECT f.id, f.storage_key FROM user_avatars a
+            JOIN media_files f ON f.id = a.media_id WHERE a.user_id = ?`).get(user.id) || null;
           const inserted = sql(`INSERT INTO media_files
             (owner_id, storage_key, original_name, media_type, mime_type, size_bytes, sha256, width, height, status, created_at, updated_at)
             VALUES (?, ?, ?, 'image', ?, ?, ?, ?, ?, 'ready', ?, ?)`)
@@ -175,11 +172,23 @@ function createMediaHandler({ db, mediaDir = process.env.XM_MEDIA_DIR || "", res
           sql(`INSERT INTO user_avatars (user_id, media_id, updated_at) VALUES (?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET media_id = excluded.media_id, updated_at = excluded.updated_at`)
             .run(user.id, mediaId, now);
+          // Старую аватарку удаляем только если она ещё не используется вложениями.
+          if (previousFile && !sql("SELECT 1 FROM message_attachments WHERE media_id = ?").get(previousFile.id)) {
+            sql("DELETE FROM media_files WHERE id = ?").run(previousFile.id);
+          } else {
+            previousFile = null;
+          }
           db.exec("COMMIT");
         } catch (error) {
           db.exec("ROLLBACK");
           await fs.unlink(filePath).catch(() => {});
           throw error;
+        }
+
+        if (previousFile) {
+          const oldPath = path.resolve(mediaDir, previousFile.storage_key);
+          const root = path.resolve(mediaDir) + path.sep;
+          if (oldPath.startsWith(root)) await fs.unlink(oldPath).catch(() => {});
         }
 
         sendJson(res, 201, {

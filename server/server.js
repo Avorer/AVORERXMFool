@@ -1028,7 +1028,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
 
     leave(ws, me, data) {
       const chat = myGroup(me, data.chatId);
-      if (chat.role === "owner") throw new Fail("Перед выходом передай владельца другому участнику.", "owner_transfer_required");
+      const wasOwner = chat.role === "owner";
       sql("DELETE FROM members WHERE chat_id = ? AND user_id = ?").run(chat.id, me.id);
       sql("DELETE FROM group_roles WHERE chat_id = ? AND user_id = ?").run(chat.id, me.id);
       sql("DELETE FROM chat_reads WHERE chat_id = ? AND user_id = ?").run(chat.id, me.id);
@@ -1037,6 +1037,17 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         const mediaRows = chatMediaRows(chat.id);
         sql("DELETE FROM chats WHERE id = ?").run(chat.id);
         cleanupUnusedMessageMedia(mediaRows);
+      } else if (wasOwner) {
+        const successor = sql(`SELECT m.user_id FROM members m
+          LEFT JOIN group_roles gr ON gr.chat_id = m.chat_id AND gr.user_id = m.user_id
+          WHERE m.chat_id = ?
+          ORDER BY CASE gr.role WHEN 'admin' THEN 0 WHEN 'moderator' THEN 1 ELSE 2 END, m.user_id
+          LIMIT 1`).get(chat.id);
+        sql(`INSERT INTO group_roles (chat_id, user_id, role, created_at)
+          VALUES (?, ?, 'owner', ?)
+          ON CONFLICT(chat_id, user_id) DO UPDATE SET role='owner', created_at=excluded.created_at`)
+          .run(chat.id, successor.user_id, Date.now());
+        notifyGroupUpdated(chat.id);
       }
       sendToUsers(rest, { type: "group_event", chatId: chat.id, chat: chat.name, text: me.login + " покинул группу" });
       sendToUsers([me.id], { type: "left", chatId: chat.id, chat: chat.name }, ws); // другие вкладки

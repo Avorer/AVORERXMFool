@@ -172,6 +172,74 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
     CREATE INDEX IF NOT EXISTS push_subscriptions_user
       ON push_subscriptions (user_id);
 
+    -- Общий реестр медиафайлов. storage_key — только относительный случайный ключ,
+    -- а не путь, полученный от клиента. Сами файлы хранятся вне репозитория.
+    CREATE TABLE IF NOT EXISTS media_files (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      storage_key TEXT NOT NULL UNIQUE,
+      original_name TEXT,
+      media_type TEXT NOT NULL CHECK (media_type IN ('image', 'video')),
+      mime_type TEXT NOT NULL CHECK (
+        (media_type = 'image' AND mime_type LIKE 'image/%') OR
+        (media_type = 'video' AND mime_type LIKE 'video/%')
+      ),
+      size_bytes INTEGER NOT NULL CHECK (size_bytes > 0),
+      sha256 TEXT CHECK (sha256 IS NULL OR (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*')),
+      width INTEGER CHECK (width IS NULL OR width > 0),
+      height INTEGER CHECK (height IS NULL OR height > 0),
+      duration_ms INTEGER CHECK (duration_ms IS NULL OR duration_ms > 0),
+      status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'ready', 'failed', 'deleted')),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      deleted_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS media_files_owner_created
+      ON media_files(owner_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS media_files_type_status
+      ON media_files(media_type, status);
+
+    -- Производные версии: миниатюры, уменьшенные изображения и постеры видео.
+    CREATE TABLE IF NOT EXISTS media_variants (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      media_id INTEGER NOT NULL REFERENCES media_files(id) ON DELETE CASCADE,
+      variant_name TEXT NOT NULL
+        CHECK (variant_name IN ('thumbnail', 'small', 'medium', 'poster')),
+      storage_key TEXT NOT NULL UNIQUE,
+      mime_type TEXT NOT NULL CHECK (
+        mime_type LIKE 'image/%'
+      ),
+      size_bytes INTEGER NOT NULL CHECK (size_bytes > 0),
+      width INTEGER CHECK (width IS NULL OR width > 0),
+      height INTEGER CHECK (height IS NULL OR height > 0),
+      created_at INTEGER NOT NULL,
+      UNIQUE(media_id, variant_name)
+    );
+    CREATE INDEX IF NOT EXISTS media_variants_media
+      ON media_variants(media_id);
+
+    -- Текущая аватарка пользователя. История замен не хранится в этой таблице.
+    CREATE TABLE IF NOT EXISTS user_avatars (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      media_id INTEGER NOT NULL REFERENCES media_files(id) ON DELETE RESTRICT,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS user_avatars_media
+      ON user_avatars(media_id);
+
+    -- Связь сообщений с вложениями заложена заранее; отправку медиа включим отдельно.
+    CREATE TABLE IF NOT EXISTS message_attachments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+      media_id INTEGER NOT NULL REFERENCES media_files(id) ON DELETE RESTRICT,
+      position INTEGER NOT NULL DEFAULT 0 CHECK (position >= 0),
+      created_at INTEGER NOT NULL,
+      UNIQUE(message_id, position)
+    );
+    CREATE INDEX IF NOT EXISTS message_attachments_media
+      ON message_attachments(media_id);
+
     INSERT OR IGNORE INTO chat_reads (chat_id, user_id, last_read_message_id)
     SELECT m.chat_id, m.user_id,
       COALESCE((SELECT MAX(msg.id) FROM messages msg WHERE msg.chat_id = m.chat_id), 0)

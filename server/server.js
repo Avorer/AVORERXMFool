@@ -935,7 +935,9 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         throw new Fail("Информационный канал доступен только для чтения.", "read_only");
       }
       const text = typeof data.text === "string" ? data.text.trim() : "";
-      if (!text) throw new Fail("Пустое сообщение.");
+      const attachmentIds = data.attachmentIds === undefined ? [] : data.attachmentIds;
+      if (!Array.isArray(attachmentIds) || attachmentIds.length > 10 || attachmentIds.some(id => !Number.isSafeInteger(id) || id < 1) || new Set(attachmentIds).size !== attachmentIds.length) throw new Fail("Некорректный список вложений.");
+      if (!text && !attachmentIds.length) throw new Fail("Пустое сообщение.");
 
       const characters = Array.from(text);
       if (characters.length > TEXT_TOTAL_MAX) {
@@ -961,6 +963,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         offset = end;
       }
 
+      if (!parts.length) parts.push("");
       const now = Date.now();
       ws.sent = (ws.sent || []).filter(time => now - time < 5000);
       // длинный текст считается по числу частей, иначе им можно обойти защиту от спама
@@ -975,12 +978,21 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       const messages = [];
       db.exec("BEGIN IMMEDIATE");
       try {
+        if (attachmentIds.length) {
+          const marks = attachmentIds.map(() => "?").join(",");
+          const owned = sql("SELECT id FROM media_files WHERE owner_id = ? AND status = ? AND id IN (" + marks + ")").all(me.id, "ready", ...attachmentIds);
+          if (owned.length !== attachmentIds.length) throw new Fail("Вложение не найдено или уже недоступно.");
+          const used = sql("SELECT media_id FROM message_attachments WHERE media_id IN (" + marks + ")").all(...attachmentIds);
+          if (used.length) throw new Fail("Вложение уже отправлено.");
+        }
         for (const part of parts) {
           const result = sql("INSERT INTO messages (chat_id, sender_id, text, created_at) VALUES (?, ?, ?, ?)")
             .run(chat.id, me.id, part, Date.now());
-          messages.push(withReadReceipts(
-            sql(MESSAGE + " WHERE m.id = ?").get(Number(result.lastInsertRowid))
-          ));
+          const messageId = Number(result.lastInsertRowid);
+          if (!messages.length) for (let i = 0; i < attachmentIds.length; i++) {
+            sql("INSERT INTO message_attachments (message_id, media_id, position, created_at) VALUES (?, ?, ?, ?)").run(messageId, attachmentIds[i], i, Date.now());
+          }
+          messages.push(withReadReceipts(sql(MESSAGE + " WHERE m.id = ?").get(messageId)));
         }
         db.exec("COMMIT");
       } catch (error) {

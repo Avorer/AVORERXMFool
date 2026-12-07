@@ -162,15 +162,15 @@ function createMediaHandler({ db, mediaDir = process.env.XM_MEDIA_DIR || "", res
           try {
             db.exec("BEGIN IMMEDIATE");
             previousFile = sql("SELECT f.id, f.storage_key FROM group_avatars a JOIN media_files f ON f.id=a.media_id WHERE a.chat_id=?").get(chatId) || null;
-            const inserted = sql(\`INSERT INTO media_files
+            const inserted = sql(`INSERT INTO media_files
               (owner_id, storage_key, original_name, media_type, mime_type, size_bytes, sha256, width, height, status, created_at, updated_at)
-              VALUES (?, ?, ?, 'image', ?, ?, ?, ?, ?, 'ready', ?, ?)\`)
+              VALUES (?, ?, ?, 'image', ?, ?, ?, ?, ?, 'ready', ?, ?)`)
               .run(user.id, "group-avatars/" + storageKey, "group-avatar" + info.extension,
                 info.mimeType, buffer.length, crypto.createHash("sha256").update(buffer).digest("hex"),
                 info.width, info.height, now, now);
             mediaId = Number(inserted.lastInsertRowid);
-            sql(\`INSERT INTO group_avatars (chat_id, media_id, updated_at) VALUES (?, ?, ?)
-              ON CONFLICT(chat_id) DO UPDATE SET media_id=excluded.media_id, updated_at=excluded.updated_at\`)
+            sql(`INSERT INTO group_avatars (chat_id, media_id, updated_at) VALUES (?, ?, ?)
+              ON CONFLICT(chat_id) DO UPDATE SET media_id=excluded.media_id, updated_at=excluded.updated_at`)
               .run(chatId, mediaId, now);
             if (previousFile && !sql("SELECT 1 FROM message_attachments WHERE media_id=? UNION SELECT 1 FROM user_avatars WHERE media_id=?").get(previousFile.id, previousFile.id)) {
               sql("DELETE FROM media_files WHERE id=?").run(previousFile.id);

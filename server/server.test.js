@@ -1698,4 +1698,10 @@ test("роли группы, настройки, ограничения отпр
   assert.ok((await bob.req("updateGroupSettings", { chatId, adminsOnly: false })).ok);
   assert.ok((await bob.req("removeGroupMember", { chatId, login: "carol" })).ok);
   assert.equal((await carol.req("send", { chatId, text: "после удаления" })).code, "no_chat");
+
+  const second = await alice.req("createGroup", { name: "Автопередача владельца" });
+  assert.ok((await alice.req("invite", { chatId: second.chat.id, login: "bob" })).ok);
+  assert.ok((await alice.req("leave", { chatId: second.chat.id })).ok);
+  const bobGroups = await bob.req("groups");
+  assert.equal(bobGroups.groups.find(group => group.id === second.chat.id).role, "owner");
 });

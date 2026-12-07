@@ -198,8 +198,15 @@ function createMediaHandler({ db, mediaDir = process.env.XM_MEDIA_DIR || "", res
       }
 
       const avatarMatch = /^\/media\/avatar\/(\d+)$/.exec(pathname);
-      if (avatarMatch && (req.method === "GET" || req.method === "HEAD")) {
-        const targetId = Number(avatarMatch[1]);
+      if ((avatarMatch || pathname === "/media/avatar") &&
+          (req.method === "GET" || req.method === "HEAD")) {
+        let targetId = avatarMatch ? Number(avatarMatch[1]) : 0;
+        if (!avatarMatch) {
+          const login = String(url.searchParams.get("login") || "").trim().toLowerCase();
+          if (/^[a-z0-9_.-]{3,24}$/.test(login)) {
+            targetId = sql("SELECT id FROM users WHERE login = ?").get(login)?.id || 0;
+          }
+        }
         if (!Number.isSafeInteger(targetId) || targetId < 1) {
           sendJson(res, 404, { ok: false, code: "not_found", error: "Аватарка не найдена." }, cors);
           return true;
@@ -233,7 +240,7 @@ function createMediaHandler({ db, mediaDir = process.env.XM_MEDIA_DIR || "", res
       }
 
       sendJson(res, 405, { ok: false, code: "method_not_allowed", error: "Метод не поддерживается." }, {
-        ...cors, Allow: pathname === "/media/avatar" ? "POST, DELETE, OPTIONS" : "GET, HEAD, OPTIONS"
+        ...cors, Allow: pathname === "/media/avatar" ? "GET, HEAD, POST, DELETE, OPTIONS" : "GET, HEAD, OPTIONS"
       });
       return true;
     } catch (error) {

@@ -1,5 +1,6 @@
 // Загрузка и выдача вложений сообщений. Файлы хранятся вне репозитория.
 const fs = require("node:fs/promises");
+const streamFs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 
@@ -78,9 +79,36 @@ function createMessageMediaHandler({db,mediaDir,allowedOrigins=[],resolveSession
         if(!row){json(res,404,{ok:false,code:"not_found",error:"Файл не найден."},cors);return true;}
         const file=path.resolve(mediaDir,row.storage_key), root=path.resolve(mediaDir)+path.sep;
         if(!file.startsWith(root)){json(res,404,{ok:false,code:"not_found",error:"Файл не найден."},cors);return true;}
-        const data=await fs.readFile(file);
-        res.writeHead(200,{"Content-Type":row.mime_type,"Content-Length":data.length,"Cache-Control":"private, max-age=60","ETag":'"'+row.sha256+'"',"X-Content-Type-Options":"nosniff","Content-Security-Policy":"default-src 'none'; sandbox",...cors});
-        res.end(req.method==="HEAD"?undefined:data);return true;
+        const stat=await fs.stat(file);
+        const headers={"Content-Type":row.mime_type,"Accept-Ranges":"bytes","Cache-Control":"private, max-age=60","ETag":'"'+row.sha256+'"',"X-Content-Type-Options":"nosniff","Content-Security-Policy":"default-src 'none'; sandbox",...cors};
+        let start=0,end=stat.size-1,status=200;
+        const range=req.headers.range;
+        if(range) {
+          const parsed=/^bytes=(\d*)-(\d*)$/.exec(range);
+          if(!parsed || (!parsed[1] && !parsed[2])) {
+            json(res,416,{ok:false,code:"invalid_range",error:"Некорректный диапазон."},{...cors,"Content-Range":"bytes */"+stat.size});return true;
+          }
+          if(!parsed[1]) {
+            const suffix=Number(parsed[2]);
+            if(!suffix){json(res,416,{ok:false,code:"invalid_range",error:"Некорректный диапазон."},{...cors,"Content-Range":"bytes */"+stat.size});return true;}
+            start=Math.max(0,stat.size-suffix);
+          } else {
+            start=Number(parsed[1]);
+            end=parsed[2]?Math.min(Number(parsed[2]),stat.size-1):stat.size-1;
+          }
+          if(start>=stat.size || end<start) {
+            json(res,416,{ok:false,code:"invalid_range",error:"Диапазон вне файла."},{...cors,"Content-Range":"bytes */"+stat.size});return true;
+          }
+          status=206;headers["Content-Range"]="bytes "+start+"-"+end+"/"+stat.size;
+        }
+        headers["Content-Length"]=end-start+1;
+        res.writeHead(status,headers);
+        if(req.method==="HEAD"){res.end();return true;}
+        await new Promise((resolve,reject)=>{
+          const input=streamFs.createReadStream(file,{start,end});
+          input.on("error",reject);res.on("close",resolve);res.on("finish",resolve);input.pipe(res);
+        });
+        return true;
       }
       json(res,405,{ok:false,code:"method_not_allowed",error:"Метод не поддерживается."},{...cors,Allow:upload?"POST, OPTIONS":"GET, HEAD, OPTIONS"});return true;
     } catch(e) {

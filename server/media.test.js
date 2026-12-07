@@ -54,7 +54,7 @@ async function setup(t, withStorage = true) {
       ...(options.auth === false ? {} : { Authorization: "Bearer " + token })
     }
   });
-  return { db, userId, request };
+  return { db, userId, request, base };
 }
 
 test("PNG определяется по содержимому, а не по имени или MIME клиента", () => {
@@ -139,4 +139,30 @@ test("при ненастроенном каталоге запись не на�
   const { request } = await setup(t, false);
   const response = await request("/media/avatar", { method: "POST", body: PNG });
   assert.equal(response.status, 503);
+});
+
+
+test("аватар группы доступен участникам, но менять его могут только владелец и администраторы", async t => {
+  const { db, userId, request, base } = await setup(t);
+  const now = Date.now();
+  const bobId = Number(db.prepare("INSERT INTO users (login, password, created_at) VALUES ('bob', 'hash', ?)").run(now).lastInsertRowid);
+  const chatId = Number(db.prepare("INSERT INTO chats (type, name) VALUES ('group', 'Группа')").run().lastInsertRowid);
+  db.prepare("INSERT INTO members (chat_id,user_id) VALUES (?,?), (?,?)").run(chatId,userId,chatId,bobId);
+  db.prepare("INSERT INTO group_settings (chat_id, admins_only, updated_at) VALUES (?,0,?)").run(chatId,now);
+  db.prepare("INSERT INTO group_roles (chat_id,user_id,role,created_at) VALUES (?,?,'owner',?)").run(chatId,userId,now);
+  const bobToken = crypto.randomBytes(32).toString("base64url"), bobHash = crypto.createHash("sha256").update(bobToken).digest("hex");
+  db.prepare("INSERT INTO sessions (token_hash,user_id,expires_at) VALUES (?,?,?)").run(bobHash,bobId,now+60000);
+  const bobRequest = (url, options={}) => fetch(base + url, { ...options, headers: {
+    Origin: ORIGIN, Authorization: "Bearer " + bobToken, ...(options.headers || {})
+  }});
+  const uploaded = await request("/media/group-avatar/" + chatId, { method:"POST", body:PNG });
+  assert.equal(uploaded.status,201);
+  const denied = await bobRequest("/media/group-avatar/" + chatId, { method:"POST", body:PNG });
+  assert.equal(denied.status,403);
+  const visible = await bobRequest("/media/group-avatar/" + chatId);
+  assert.equal(visible.status,200);
+  assert.deepEqual(Buffer.from(await visible.arrayBuffer()),PNG);
+  const removed = await request("/media/group-avatar/" + chatId,{method:"DELETE"});
+  assert.equal(removed.status,200);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM group_avatars").get().n,0);
 });

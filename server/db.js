@@ -110,6 +110,19 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       PRIMARY KEY (chat_id, user_id)
     );
+    CREATE TABLE IF NOT EXISTS group_settings (
+      chat_id INTEGER PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
+      admins_only INTEGER NOT NULL DEFAULT 0 CHECK (admins_only IN (0, 1)),
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS group_roles (
+      chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'moderator')),
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (chat_id, user_id)
+    );
+    CREATE INDEX IF NOT EXISTS group_roles_user ON group_roles(user_id, chat_id);
 
     CREATE TABLE IF NOT EXISTS system_chats (
       chat_id INTEGER PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
@@ -227,6 +240,12 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
     );
     CREATE INDEX IF NOT EXISTS user_avatars_media
       ON user_avatars(media_id);
+    CREATE TABLE IF NOT EXISTS group_avatars (
+      chat_id INTEGER PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
+      media_id INTEGER NOT NULL REFERENCES media_files(id) ON DELETE RESTRICT,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS group_avatars_media ON group_avatars(media_id);
 
     -- Связь сообщений с вложениями заложена заранее; отправку медиа включим отдельно.
     CREATE TABLE IF NOT EXISTS message_attachments (
@@ -246,6 +265,18 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
     FROM members m;
   `);
 
+  db.exec(`
+    INSERT OR IGNORE INTO group_settings (chat_id, admins_only, updated_at)
+    SELECT c.id, 0, strftime('%s','now') * 1000 FROM chats c
+    WHERE c.type = 'group'
+      AND NOT EXISTS (SELECT 1 FROM system_chats sc WHERE sc.chat_id = c.id);
+    INSERT OR IGNORE INTO group_roles (chat_id, user_id, role, created_at)
+    SELECT m.chat_id, MIN(m.user_id), 'owner', strftime('%s','now') * 1000
+    FROM members m JOIN chats c ON c.id = m.chat_id
+    WHERE c.type = 'group'
+      AND NOT EXISTS (SELECT 1 FROM system_chats sc WHERE sc.chat_id = c.id)
+    GROUP BY m.chat_id;
+  `);
   const messageColumns = db.prepare("PRAGMA table_info(messages)").all();
   if (!messageColumns.some(column => column.name === "forwarded_from_login")) {
     db.exec("ALTER TABLE messages ADD COLUMN forwarded_from_login TEXT");

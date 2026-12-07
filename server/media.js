@@ -86,13 +86,14 @@ function sendJson(res, status, data, headers = {}) {
   res.end(JSON.stringify(data));
 }
 
-function createMediaHandler({ db, mediaDir = process.env.XM_MEDIA_DIR || "", resolveSession, allowedOrigins = [] }) {
+function createMediaHandler({ db, mediaDir = process.env.XM_MEDIA_DIR || "", resolveSession, allowedOrigins = [], onGroupAvatarChanged = () => {} }) {
   const sql = query => db.prepare(query);
 
   return async function handleMedia(req, res, url) {
     const pathname = url.pathname;
+    const isGroupAvatarRoute = /^\/media\/group-avatar\/\d+$/.test(pathname);
     const isAvatarRoute = pathname === "/media/avatar" || /^\/media\/avatar\/\d+$/.test(pathname);
-    if (!isAvatarRoute) return false;
+    if (!isAvatarRoute && !isGroupAvatarRoute) return false;
 
     const origin = req.headers.origin || "";
     const cors = {};
@@ -125,7 +126,100 @@ function createMediaHandler({ db, mediaDir = process.env.XM_MEDIA_DIR || "", res
       return true;
     }
 
-    try {
+      const groupAvatarMatch = /^\/media\/group-avatar\/(\d+)$/.exec(pathname);
+      if (groupAvatarMatch) {
+        const chatId = Number(groupAvatarMatch[1]);
+        const chat = sql("SELECT id FROM chats WHERE id = ? AND type = 'group' AND NOT EXISTS (SELECT 1 FROM system_chats WHERE chat_id = chats.id)").get(chatId);
+        const member = chat && sql("SELECT 1 FROM members WHERE chat_id = ? AND user_id = ?").get(chatId, user.id);
+        if (!chat || !member) {
+          sendJson(res, 404, { ok: false, code: "not_found", error: "Аватарка группы не найдена." }, cors); return true;
+        }
+        const role = sql("SELECT role FROM group_roles WHERE chat_id = ? AND user_id = ?").get(chatId, user.id)?.role || "member";
+        if (req.method === "POST") {
+          if (role !== "owner" && role !== "admin") {
+            sendJson(res, 403, { ok: false, code: "forbidden", error: "Менять аватарку группы могут только владелец и администраторы." }, cors); return true;
+          }
+          const declaredLength = Number(req.headers["content-length"] || 0);
+          if (declaredLength > AVATAR_MAX_BYTES) {
+            sendJson(res, 413, { ok: false, code: "invalid_size", error: "Максимальный размер аватарки — 5 МБ." }, cors); req.resume(); return true;
+          }
+          const chunks = []; let total = 0;
+          for await (const chunk of req) {
+            total += chunk.length;
+            if (total > AVATAR_MAX_BYTES) {
+              sendJson(res, 413, { ok: false, code: "invalid_size", error: "Максимальный размер аватарки — 5 МБ." }, cors); return true;
+            }
+            chunks.push(chunk);
+          }
+          const buffer = Buffer.concat(chunks), info = imageInfo(buffer);
+          const storageKey = crypto.randomBytes(32).toString("hex") + info.extension;
+          const directory = path.resolve(mediaDir, "group-avatars");
+          const filePath = path.join(directory, storageKey), now = Date.now();
+          await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+          await fs.writeFile(filePath, buffer, { flag: "wx", mode: 0o600 });
+          let previousFile = null, mediaId;
+          try {
+            db.exec("BEGIN IMMEDIATE");
+            previousFile = sql("SELECT f.id, f.storage_key FROM group_avatars a JOIN media_files f ON f.id=a.media_id WHERE a.chat_id=?").get(chatId) || null;
+            const inserted = sql(\`INSERT INTO media_files
+              (owner_id, storage_key, original_name, media_type, mime_type, size_bytes, sha256, width, height, status, created_at, updated_at)
+              VALUES (?, ?, ?, 'image', ?, ?, ?, ?, ?, 'ready', ?, ?)\`)
+              .run(user.id, "group-avatars/" + storageKey, "group-avatar" + info.extension,
+                info.mimeType, buffer.length, crypto.createHash("sha256").update(buffer).digest("hex"),
+                info.width, info.height, now, now);
+            mediaId = Number(inserted.lastInsertRowid);
+            sql(\`INSERT INTO group_avatars (chat_id, media_id, updated_at) VALUES (?, ?, ?)
+              ON CONFLICT(chat_id) DO UPDATE SET media_id=excluded.media_id, updated_at=excluded.updated_at\`)
+              .run(chatId, mediaId, now);
+            if (previousFile && !sql("SELECT 1 FROM message_attachments WHERE media_id=? UNION SELECT 1 FROM user_avatars WHERE media_id=?").get(previousFile.id, previousFile.id)) {
+              sql("DELETE FROM media_files WHERE id=?").run(previousFile.id);
+            } else previousFile = null;
+            db.exec("COMMIT");
+          } catch (error) { db.exec("ROLLBACK"); await fs.unlink(filePath).catch(() => {}); throw error; }
+          if (previousFile) {
+            const oldPath = path.resolve(mediaDir, previousFile.storage_key), root = path.resolve(mediaDir) + path.sep;
+            if (oldPath.startsWith(root)) await fs.unlink(oldPath).catch(() => {});
+          }
+          onGroupAvatarChanged(chatId);
+          sendJson(res, 201, { ok: true, chatId, mediaId, url: "/media/group-avatar/" + chatId + "?v=" + mediaId,
+            mimeType: info.mimeType, sizeBytes: buffer.length }, cors); return true;
+        }
+        if (req.method === "DELETE") {
+          if (role !== "owner" && role !== "admin") {
+            sendJson(res, 403, { ok: false, code: "forbidden", error: "Удалять аватарку группы могут только владелец и администраторы." }, cors); return true;
+          }
+          let previousFile = null;
+          db.exec("BEGIN IMMEDIATE");
+          try {
+            previousFile = sql("SELECT f.id, f.storage_key FROM group_avatars a JOIN media_files f ON f.id=a.media_id WHERE a.chat_id=?").get(chatId) || null;
+            sql("DELETE FROM group_avatars WHERE chat_id=?").run(chatId);
+            if (previousFile && !sql("SELECT 1 FROM message_attachments WHERE media_id=? UNION SELECT 1 FROM user_avatars WHERE media_id=?").get(previousFile.id, previousFile.id)) {
+              sql("DELETE FROM media_files WHERE id=?").run(previousFile.id);
+            } else previousFile = null;
+            db.exec("COMMIT");
+          } catch (error) { db.exec("ROLLBACK"); throw error; }
+          if (previousFile) {
+            const oldPath = path.resolve(mediaDir, previousFile.storage_key), root = path.resolve(mediaDir) + path.sep;
+            if (oldPath.startsWith(root)) await fs.unlink(oldPath).catch(() => {});
+          }
+          onGroupAvatarChanged(chatId);
+          sendJson(res, 200, { ok: true, deleted: true, chatId }, cors); return true;
+        }
+        if (req.method === "GET" || req.method === "HEAD") {
+          const avatar = sql("SELECT f.storage_key, f.mime_type, f.size_bytes, f.sha256 FROM group_avatars a JOIN media_files f ON f.id=a.media_id WHERE a.chat_id=? AND f.status='ready'").get(chatId);
+          if (!avatar) { sendJson(res, 404, { ok: false, code: "not_found", error: "Аватарка группы не найдена." }, cors); return true; }
+          const filePath = path.resolve(mediaDir, avatar.storage_key), root = path.resolve(mediaDir) + path.sep;
+          if (!filePath.startsWith(root)) { sendJson(res, 404, { ok: false, code: "not_found", error: "Аватарка группы не найдена." }, cors); return true; }
+          const buffer = await fs.readFile(filePath);
+          res.writeHead(200, { "Content-Type": avatar.mime_type, "Content-Length": buffer.length,
+            "Cache-Control": "private, max-age=60", ETag: '"' + avatar.sha256 + '"',
+            "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; sandbox", ...cors });
+          res.end(req.method === "HEAD" ? undefined : buffer); return true;
+        }
+        sendJson(res, 405, { ok: false, code: "method_not_allowed", error: "Метод не поддерживается." },
+          { ...cors, Allow: "GET, HEAD, POST, DELETE, OPTIONS" }); return true;
+      }
+
       if (pathname === "/media/avatar" && req.method === "POST") {
         const declaredLength = Number(req.headers["content-length"] || 0);
         if (declaredLength > AVATAR_MAX_BYTES) {

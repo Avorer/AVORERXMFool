@@ -14,6 +14,7 @@ const { createMediaHandler } = require("./media");
 const { createMessageMediaHandler } = require("./message-media");
 
 const SESSION_MS = 30 * 24 * 3600 * 1000;
+const SESSION_REFRESH_MS = 24 * 3600 * 1000; // сеанс продлевается при использовании, но не чаще раза в сутки
 const PAGE = 50;
 const TEXT_MAX = 2000;
 const TEXT_TOTAL_MAX = 100000;
@@ -385,6 +386,14 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
   }
 
   const memberIds = chatId => sql("SELECT user_id FROM members WHERE chat_id = ?").all(chatId).map(r => r.user_id);
+
+  // Скользящий срок сеанса: пока человек пользуется мессенджером, его не выкидывает ровно через 30 дней после входа.
+  function touchSession(tokenHash) {
+    if (!tokenHash) return;
+    const now = Date.now();
+    sql("UPDATE sessions SET expires_at = ? WHERE token_hash = ? AND expires_at > ? AND expires_at < ?")
+      .run(now + SESSION_MS, tokenHash, now, now + SESSION_MS - SESSION_REFRESH_MS);
+  }
 
   function openSession(ws, userId) {
     const wasOnline = onlineIds().has(userId);
@@ -1569,6 +1578,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         [...wss.clients].some(client => client !== ws && sessionUser(client)?.id === user.id);
 
       ws.userId = user.id;
+      touchSession(ws.session);
 
       if (previousUserId && previousUserId !== user.id) {
         markOfflineIfLast(previousUserId, ws);
@@ -1629,6 +1639,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         push(ws, { type: "kicked" });
         markOfflineIfLast(userId, ws);
       }
+      else touchSession(ws.session); // открытое соединение тоже считается использованием
       ws.alive = false;
       ws.ping();
     }

@@ -106,7 +106,7 @@ function createMessageMediaHandler({db,mediaDir,allowedOrigins=[],resolveSession
         const row=sql(`SELECT f.storage_key,f.mime_type,f.size_bytes,f.sha256
           FROM media_files f JOIN message_attachments a ON a.media_id=f.id
           JOIN messages m ON m.id=a.message_id JOIN members mb ON mb.chat_id=m.chat_id
-          WHERE f.id=? AND f.status='ready' AND mb.user_id=?`).get(id,user.id);
+          WHERE f.id=? AND f.status='ready' AND mb.user_id=?`).get(id,userId);
         if(!row){json(res,404,{ok:false,code:"not_found",error:"Файл не найден."},cors);return true;}
         const file=path.resolve(mediaDir,row.storage_key), root=path.resolve(mediaDir)+path.sep;
         if(!file.startsWith(root)){json(res,404,{ok:false,code:"not_found",error:"Файл не найден."},cors);return true;}

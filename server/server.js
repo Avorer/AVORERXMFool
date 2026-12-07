@@ -474,6 +474,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
           chatName: forwardedFromChatName || ""
         }
       } : {}),
+      attachments: sql("SELECT f.id AS id, f.media_type AS mediaType, f.mime_type AS mimeType, f.size_bytes AS sizeBytes, f.width AS width, f.height AS height, f.duration_ms AS durationMs FROM message_attachments a JOIN media_files f ON f.id=a.media_id WHERE a.message_id=? ORDER BY a.position").all(message.id).map(file => ({ ...file, url: "/media/file/" + file.id })),
       readBy: { count: readers.length, total, readers }
     };
   }

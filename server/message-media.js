@@ -38,6 +38,25 @@ function json(res,status,data,headers={}) {
 }
 function createMessageMediaHandler({db,mediaDir,allowedOrigins=[],resolveSession}) {
   const sql=q=>db.prepare(q);
+  const accessSecret=crypto.randomBytes(32);
+  const accessTtl=10*60*1000;
+  function issueAccess(id,userId) {
+    const expires=Date.now()+accessTtl;
+    const payload=id+":"+userId+":"+expires;
+    const signature=crypto.createHmac("sha256",accessSecret).update(payload).digest("base64url");
+    return {token:userId+"."+expires+"."+signature,expiresAt:expires};
+  }
+  function verifyAccess(token,id) {
+    if(typeof token!=="string" || token.length>160) return null;
+    const parts=token.split(".");
+    if(parts.length!==3 || !/^\\d+$/.test(parts[0]) || !/^\\d+$/.test(parts[1]) || !/^[A-Za-z0-9_-]{43}$/.test(parts[2])) return null;
+    const userId=Number(parts[0]), expires=Number(parts[1]);
+    if(!Number.isSafeInteger(userId) || userId<1 || !Number.isSafeInteger(expires) || expires<=Date.now()) return null;
+    const expected=crypto.createHmac("sha256",accessSecret).update(id+":"+userId+":"+expires).digest();
+    const actual=Buffer.from(parts[2],"base64url");
+    if(actual.length!==expected.length || !crypto.timingSafeEqual(actual,expected)) return null;
+    return {userId,expiresAt:expires};
+  }
   return async function handle(req,res,url) {
     const upload=url.pathname==="/media/upload";
     const match=/^\/media\/file\/(\d+)$/.exec(url.pathname);
@@ -48,9 +67,20 @@ function createMessageMediaHandler({db,mediaDir,allowedOrigins=[],resolveSession
     if(req.method==="OPTIONS"){res.writeHead(204,cors);res.end();return true;}
     const bearer=/^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization||"");
     const user=bearer?resolveSession(bearer[1]):null;
-    if(!user){json(res,401,{ok:false,code:"auth",error:"Нужно войти."},cors);return true;}
+    const access=match && req.method==="GET" ? verifyAccess(url.searchParams.get("access"),Number(match[1])) : null;
+    if(!user && !access){json(res,401,{ok:false,code:"auth",error:"Нужно войти."},cors);return true;}
+    const userId=user?user.id:access.userId;
     if(!mediaDir){json(res,503,{ok:false,code:"media_storage_unavailable",error:"Хранилище медиафайлов не настроено."},cors);return true;}
     try {
+      if(accessMatch && req.method==="POST") {
+        if(!user){json(res,401,{ok:false,code:"auth",error:"Нужно войти."},cors);return true;}
+        const id=Number(accessMatch[1]);
+        const allowed=sql("SELECT 1 FROM media_files f JOIN message_attachments a ON a.media_id=f.id JOIN messages m ON m.id=a.message_id JOIN members mb ON mb.chat_id=m.chat_id WHERE f.id=? AND f.status='ready' AND mb.user_id=?").get(id,userId);
+        if(!allowed){json(res,404,{ok:false,code:"not_found",error:"Файл не найден."},cors);return true;}
+        const issued=issueAccess(id,user.id);
+        json(res,200,{ok:true,url:"/media/file/"+id+"?access="+encodeURIComponent(issued.token),expiresAt:issued.expiresAt},cors);
+        return true;
+      }
       if(upload && req.method==="POST") {
         const kind=url.searchParams.get("type");
         if(kind!=="image" && kind!=="video"){json(res,400,{ok:false,error:"Укажи тип image или video."},cors);return true;}

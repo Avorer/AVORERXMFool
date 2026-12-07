@@ -50,7 +50,7 @@ async function setup(t, withStorage = true) {
     ...options,
     headers: {
       ...(options.headers || {}),
-      Origin: ORIGIN,
+      Origin: (options.headers && options.headers.Origin) || ORIGIN,
       ...(options.auth === false ? {} : { Authorization: "Bearer " + token })
     }
   });

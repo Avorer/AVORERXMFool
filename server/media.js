@@ -201,7 +201,27 @@ function createMediaHandler({ db, mediaDir = process.env.XM_MEDIA_DIR || "", res
       }
 
       if (pathname === "/media/avatar" && req.method === "DELETE") {
-        sql("DELETE FROM user_avatars WHERE user_id = ?").run(user.id);
+        let previousFile = null;
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          previousFile = sql(`SELECT f.id, f.storage_key FROM user_avatars a
+            JOIN media_files f ON f.id = a.media_id WHERE a.user_id = ?`).get(user.id) || null;
+          sql("DELETE FROM user_avatars WHERE user_id = ?").run(user.id);
+          if (previousFile && !sql("SELECT 1 FROM message_attachments WHERE media_id = ?").get(previousFile.id)) {
+            sql("DELETE FROM media_files WHERE id = ?").run(previousFile.id);
+          } else {
+            previousFile = null;
+          }
+          db.exec("COMMIT");
+        } catch (error) {
+          db.exec("ROLLBACK");
+          throw error;
+        }
+        if (previousFile) {
+          const oldPath = path.resolve(mediaDir, previousFile.storage_key);
+          const root = path.resolve(mediaDir) + path.sep;
+          if (oldPath.startsWith(root)) await fs.unlink(oldPath).catch(() => {});
+        }
         sendJson(res, 200, { ok: true, deleted: true }, cors);
         return true;
       }

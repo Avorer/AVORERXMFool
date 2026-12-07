@@ -10,6 +10,7 @@ const {
 } = require("./db");
 const { sendEmail: sendEmailViaResend } = require("./email");
 const { createPushService } = require("./push");
+const { createMediaHandler } = require("./media");
 
 const SESSION_MS = 30 * 24 * 3600 * 1000;
 const PAGE = 50;
@@ -34,7 +35,7 @@ function loadConfig() {
   return JSON.parse(fs.readFileSync(fs.existsSync(file) ? file : fallback, "utf8"));
 }
 
-function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmailViaResend, emailCodeSecret = process.env.EMAIL_CODE_SECRET || "", pushOptions = {} } = {}) {
+function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmailViaResend, emailCodeSecret = process.env.EMAIL_CODE_SECRET || "", pushOptions = {}, mediaDir = process.env.XM_MEDIA_DIR || "" } = {}) {
   ensureSystemChats(db);
   const sql = text => db.prepare(text);
   const pushService = createPushService(db, pushOptions);
@@ -284,10 +285,28 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     };
   }
 
-  /* ---------- HTTP: проверка живости и локальный просмотр сайта ---------- */
-  const server = http.createServer((req, res) => {
+  /* ---------- HTTP: аватарки, проверка живости и локальный просмотр сайта ---------- */
+  const mediaHandler = createMediaHandler({
+    db, mediaDir, allowedOrigins,
+    resolveSession(token) {
+      if (typeof token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
+      return sql(`SELECT u.id, u.login FROM sessions s JOIN users u ON u.id = s.user_id
+        WHERE s.token_hash = ? AND s.expires_at > ?`).get(sha(token), Date.now()) || null;
+    }
+  });
+  const server = http.createServer(async (req, res) => {
+    let parsed;
+    try { parsed = new URL(req.url, "http://x"); } catch (e) { res.writeHead(400).end(); return; }
+    try {
+      if (await mediaHandler(req, res, parsed)) return;
+    } catch (error) {
+      console.error("Ошибка HTTP-медиа:", error);
+      if (!res.headersSent) res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" }).end(JSON.stringify({ ok: false, error: "Ошибка на сервере." }));
+      else res.destroy();
+      return;
+    }
     let name;
-    try { name = decodeURIComponent(new URL(req.url, "http://x").pathname); } catch (e) { res.writeHead(400).end(); return; }
+    try { name = decodeURIComponent(parsed.pathname); } catch (e) { res.writeHead(400).end(); return; }
     if (name === "/health") { res.writeHead(200, { "Content-Type": "text/plain" }).end("ok"); return; }
     const file = path.join(WEB, name === "/" ? "index.html" : name);
     if (!file.startsWith(WEB + path.sep)) { res.writeHead(404).end(); return; }

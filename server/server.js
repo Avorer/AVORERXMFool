@@ -11,6 +11,7 @@ const {
 const { sendEmail: sendEmailViaResend } = require("./email");
 const { createPushService } = require("./push");
 const { createMediaHandler } = require("./media");
+const { createMessageMediaHandler } = require("./message-media");
 
 const SESSION_MS = 30 * 24 * 3600 * 1000;
 const PAGE = 50;
@@ -294,11 +295,16 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         WHERE s.token_hash = ? AND s.expires_at > ?`).get(sha(token), Date.now()) || null;
     }
   });
+  const messageMediaHandler = createMessageMediaHandler({ db, mediaDir, allowedOrigins, resolveSession(token) {
+    if (typeof token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
+    return sql("SELECT u.id, u.login FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?").get(sha(token), Date.now()) || null;
+  }});
   const server = http.createServer(async (req, res) => {
     let parsed;
     try { parsed = new URL(req.url, "http://x"); } catch (e) { res.writeHead(400).end(); return; }
     try {
       if (await mediaHandler(req, res, parsed)) return;
+      if (await messageMediaHandler(req, res, parsed)) return;
     } catch (error) {
       console.error("Ошибка HTTP-медиа:", error);
       if (!res.headersSent) res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" }).end(JSON.stringify({ ok: false, error: "Ошибка на сервере." }));
@@ -442,6 +448,31 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
                    m.forwarded_from_chat_name AS forwardedFromChatName
                    FROM messages m LEFT JOIN users u ON u.id = m.sender_id`;
 
+  function cleanupUnusedMessageMedia(rows) {
+    if (!mediaDir || !rows || !rows.length) return;
+    const root = path.resolve(mediaDir) + path.sep;
+    for (const row of rows) {
+      if (sql("SELECT 1 FROM message_attachments WHERE media_id = ?").get(row.id) ||
+          sql("SELECT 1 FROM user_avatars WHERE media_id = ?").get(row.id)) continue;
+      const removed = sql("DELETE FROM media_files WHERE id = ?").run(row.id);
+      if (!removed.changes) continue;
+      const file = path.resolve(mediaDir, row.storage_key);
+      if (file.startsWith(root)) {
+        try { fs.unlinkSync(file); } catch (error) {
+          if (error.code !== "ENOENT") console.error("Не удалось удалить медиафайл:", error);
+        }
+      }
+    }
+  }
+
+  function messageMediaRows(messageId) {
+    return sql("SELECT f.id, f.storage_key FROM message_attachments a JOIN media_files f ON f.id = a.media_id WHERE a.message_id = ?").all(messageId);
+  }
+
+  function chatMediaRows(chatId) {
+    return sql("SELECT DISTINCT f.id, f.storage_key FROM message_attachments a JOIN messages m ON m.id = a.message_id JOIN media_files f ON f.id = a.media_id WHERE m.chat_id = ?").all(chatId);
+  }
+
   function withReadReceipts(message) {
     if (!message) return message;
 
@@ -468,6 +499,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
           chatName: forwardedFromChatName || ""
         }
       } : {}),
+      attachments: sql("SELECT f.id AS id, f.media_type AS mediaType, f.mime_type AS mimeType, f.size_bytes AS sizeBytes, f.width AS width, f.height AS height, f.duration_ms AS durationMs FROM message_attachments a JOIN media_files f ON f.id=a.media_id WHERE a.message_id=? ORDER BY a.position").all(message.id).map(file => ({ ...file, url: "/media/file/" + file.id })),
       readBy: { count: readers.length, total, readers }
     };
   }
@@ -867,7 +899,11 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       const chat = myGroup(me, data.chatId);
       sql("DELETE FROM members WHERE chat_id = ? AND user_id = ?").run(chat.id, me.id);
       const rest = memberIds(chat.id);
-      if (!rest.length) sql("DELETE FROM chats WHERE id = ?").run(chat.id);
+      if (!rest.length) {
+        const mediaRows = chatMediaRows(chat.id);
+        sql("DELETE FROM chats WHERE id = ?").run(chat.id);
+        cleanupUnusedMessageMedia(mediaRows);
+      }
       sendToUsers(rest, { type: "group_event", chatId: chat.id, chat: chat.name, text: me.login + " покинул группу" });
       sendToUsers([me.id], { type: "left", chatId: chat.id, chat: chat.name }, ws); // другие вкладки
       return { name: chat.name, deleted: !rest.length };
@@ -880,7 +916,9 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       const participants = memberIds(chat.id);
       if (participants.length !== 2) throw new Fail("Некорректный состав личного диалога.");
 
+      const mediaRows = chatMediaRows(chat.id);
       sql("DELETE FROM chats WHERE id = ?").run(chat.id);
+      cleanupUnusedMessageMedia(mediaRows);
       sendToUsers(participants, { type: "chat_deleted", chatId: chat.id });
 
       return { deleted: true, chatId: chat.id };
@@ -906,11 +944,13 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         throw new Fail("Можно удалять только свои сообщения.", "not_message_owner");
       }
 
+      const mediaRows = messageMediaRows(messageId);
       const deleted = sql(
         "DELETE FROM messages WHERE id = ? AND chat_id = ? AND sender_id = ?"
       ).run(messageId, chat.id, me.id);
 
       if (!deleted.changes) throw new Fail("Сообщение уже удалено.", "message_not_found");
+      cleanupUnusedMessageMedia(mediaRows);
 
       // Событие получают все активные соединения участников, включая другие вкладки автора.
       sendToUsers(memberIds(chat.id), {
@@ -928,7 +968,9 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         throw new Fail("Информационный канал доступен только для чтения.", "read_only");
       }
       const text = typeof data.text === "string" ? data.text.trim() : "";
-      if (!text) throw new Fail("Пустое сообщение.");
+      const attachmentIds = data.attachmentIds === undefined ? [] : data.attachmentIds;
+      if (!Array.isArray(attachmentIds) || attachmentIds.length > 10 || attachmentIds.some(id => !Number.isSafeInteger(id) || id < 1) || new Set(attachmentIds).size !== attachmentIds.length) throw new Fail("Некорректный список вложений.");
+      if (!text && !attachmentIds.length) throw new Fail("Пустое сообщение.");
 
       const characters = Array.from(text);
       if (characters.length > TEXT_TOTAL_MAX) {
@@ -954,6 +996,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         offset = end;
       }
 
+      if (!parts.length) parts.push("");
       const now = Date.now();
       ws.sent = (ws.sent || []).filter(time => now - time < 5000);
       // длинный текст считается по числу частей, иначе им можно обойти защиту от спама
@@ -968,12 +1011,21 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       const messages = [];
       db.exec("BEGIN IMMEDIATE");
       try {
+        if (attachmentIds.length) {
+          const marks = attachmentIds.map(() => "?").join(",");
+          const owned = sql("SELECT id FROM media_files WHERE owner_id = ? AND status = ? AND id IN (" + marks + ")").all(me.id, "ready", ...attachmentIds);
+          if (owned.length !== attachmentIds.length) throw new Fail("Вложение не найдено или уже недоступно.");
+          const used = sql("SELECT media_id FROM message_attachments WHERE media_id IN (" + marks + ")").all(...attachmentIds);
+          if (used.length) throw new Fail("Вложение уже отправлено.");
+        }
         for (const part of parts) {
           const result = sql("INSERT INTO messages (chat_id, sender_id, text, created_at) VALUES (?, ?, ?, ?)")
             .run(chat.id, me.id, part, Date.now());
-          messages.push(withReadReceipts(
-            sql(MESSAGE + " WHERE m.id = ?").get(Number(result.lastInsertRowid))
-          ));
+          const messageId = Number(result.lastInsertRowid);
+          if (!messages.length) for (let i = 0; i < attachmentIds.length; i++) {
+            sql("INSERT INTO message_attachments (message_id, media_id, position, created_at) VALUES (?, ?, ?, ?)").run(messageId, attachmentIds[i], i, Date.now());
+          }
+          messages.push(withReadReceipts(sql(MESSAGE + " WHERE m.id = ?").get(messageId)));
         }
         db.exec("COMMIT");
       } catch (error) {

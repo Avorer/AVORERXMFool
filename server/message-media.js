@@ -1,0 +1,152 @@
+// Загрузка и выдача вложений сообщений. Файлы хранятся вне репозитория.
+const fs = require("node:fs/promises");
+const streamFs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+
+const IMAGE_MAX = 20 * 1024 * 1024;
+const VIDEO_MAX = 90 * 1024 * 1024;
+class MessageMediaError extends Error {
+  constructor(message, status = 400, code = "media_error") {
+    super(message); this.status = status; this.code = code;
+  }
+}
+function detect(buffer, kind) {
+  if (!Buffer.isBuffer(buffer) || !buffer.length) throw new MessageMediaError("Файл пустой.");
+  if (kind === "image") {
+    if (buffer.length > IMAGE_MAX) throw new MessageMediaError("Фото должно быть не больше 20 МБ.", 413, "invalid_size");
+    if (buffer.length >= 24 && buffer.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])) && buffer.toString("ascii",12,16)==="IHDR") {
+      const width=buffer.readUInt32BE(16), height=buffer.readUInt32BE(20);
+      if (!width || !height || width>12000 || height>12000 || width*height>40000000) throw new MessageMediaError("Некорректные размеры фото.");
+      return {mime:"image/png",ext:".png",width,height};
+    }
+    if (buffer.length>4 && buffer[0]===255 && buffer[1]===216) return {mime:"image/jpeg",ext:".jpg",width:null,height:null};
+    if (buffer.length>=30 && buffer.toString("ascii",0,4)==="RIFF" && buffer.toString("ascii",8,12)==="WEBP") return {mime:"image/webp",ext:".webp",width:null,height:null};
+    throw new MessageMediaError("Поддерживаются фото JPEG, PNG и WebP.",415,"unsupported_format");
+  }
+  if (kind === "video") {
+    if (buffer.length > VIDEO_MAX) throw new MessageMediaError("Видео должно быть не больше 90 МБ.", 413, "invalid_size");
+    if (buffer.length>=12 && buffer.toString("ascii",4,8)==="ftyp") return {mime:"video/mp4",ext:".mp4",width:null,height:null};
+    if (buffer.length>=4 && buffer[0]===0x1a && buffer[1]===0x45 && buffer[2]===0xdf && buffer[3]===0xa3) return {mime:"video/webm",ext:".webm",width:null,height:null};
+    throw new MessageMediaError("Поддерживаются видео MP4 и WebM.",415,"unsupported_format");
+  }
+  throw new MessageMediaError("Неизвестный тип файла.");
+}
+function json(res,status,data,headers={}) {
+  res.writeHead(status,{"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store","X-Content-Type-Options":"nosniff",...headers});
+  res.end(JSON.stringify(data));
+}
+function createMessageMediaHandler({db,mediaDir,allowedOrigins=[],resolveSession}) {
+  const sql=q=>db.prepare(q);
+  const accessSecret=crypto.randomBytes(32);
+  const accessTtl=10*60*1000;
+  function issueAccess(id,userId) {
+    const expires=Date.now()+accessTtl;
+    const payload=id+":"+userId+":"+expires;
+    const signature=crypto.createHmac("sha256",accessSecret).update(payload).digest("base64url");
+    return {token:userId+"."+expires+"."+signature,expiresAt:expires};
+  }
+  function verifyAccess(token,id) {
+    if(typeof token!=="string" || token.length>160) return null;
+    const parts=token.split(".");
+    if(parts.length!==3 || !/^\d+$/.test(parts[0]) || !/^\d+$/.test(parts[1]) || !/^[A-Za-z0-9_-]{43}$/.test(parts[2])) return null;
+    const userId=Number(parts[0]), expires=Number(parts[1]);
+    if(!Number.isSafeInteger(userId) || userId<1 || !Number.isSafeInteger(expires) || expires<=Date.now()) return null;
+    const expected=crypto.createHmac("sha256",accessSecret).update(id+":"+userId+":"+expires).digest();
+    const actual=Buffer.from(parts[2],"base64url");
+    if(actual.length!==expected.length || !crypto.timingSafeEqual(actual,expected)) return null;
+    return {userId,expiresAt:expires};
+  }
+  return async function handle(req,res,url) {
+    const upload=url.pathname==="/media/upload";
+    const match=/^\/media\/file\/(\d+)$/.exec(url.pathname);
+    const accessMatch=/^\/media\/file\/(\d+)\/access$/.exec(url.pathname);
+    if (!upload && !match && !accessMatch) return false;
+    const origin=req.headers.origin||"", cors={};
+    if(origin && allowedOrigins.includes(origin)){cors["Access-Control-Allow-Origin"]=origin;cors["Access-Control-Allow-Methods"]="GET, HEAD, POST, OPTIONS";cors["Access-Control-Allow-Headers"]="Authorization, Content-Type";cors.Vary="Origin";}
+    else if(origin){json(res,403,{ok:false,code:"origin_forbidden",error:"Источник запроса запрещён."});return true;}
+    if(req.method==="OPTIONS"){res.writeHead(204,cors);res.end();return true;}
+    const bearer=/^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization||"");
+    const user=bearer?resolveSession(bearer[1]):null;
+    const access=match && req.method==="GET" ? verifyAccess(url.searchParams.get("access"),Number(match[1])) : null;
+    if(!user && !access){json(res,401,{ok:false,code:"auth",error:"Нужно войти."},cors);return true;}
+    const userId=user?user.id:access.userId;
+    if(!mediaDir){json(res,503,{ok:false,code:"media_storage_unavailable",error:"Хранилище медиафайлов не настроено."},cors);return true;}
+    try {
+      if(accessMatch && req.method==="POST") {
+        if(!user){json(res,401,{ok:false,code:"auth",error:"Нужно войти."},cors);return true;}
+        const id=Number(accessMatch[1]);
+        const allowed=sql("SELECT 1 FROM media_files f JOIN message_attachments a ON a.media_id=f.id JOIN messages m ON m.id=a.message_id JOIN members mb ON mb.chat_id=m.chat_id WHERE f.id=? AND f.status='ready' AND mb.user_id=?").get(id,userId);
+        if(!allowed){json(res,404,{ok:false,code:"not_found",error:"Файл не найден."},cors);return true;}
+        const issued=issueAccess(id,user.id);
+        json(res,200,{ok:true,url:"/media/file/"+id+"?access="+encodeURIComponent(issued.token),expiresAt:issued.expiresAt},cors);
+        return true;
+      }
+      if(upload && req.method==="POST") {
+        const kind=url.searchParams.get("type");
+        if(kind!=="image" && kind!=="video"){json(res,400,{ok:false,error:"Укажи тип image или video."},cors);return true;}
+        const limit=kind==="image"?IMAGE_MAX:VIDEO_MAX, declared=Number(req.headers["content-length"]||0);
+        if(declared>limit){json(res,413,{ok:false,code:"invalid_size",error:"Файл превышает допустимый размер."},cors);req.resume();return true;}
+        const chunks=[];let total=0;
+        for await(const chunk of req){total+=chunk.length;if(total>limit){json(res,413,{ok:false,code:"invalid_size",error:"Файл превышает допустимый размер."},cors);return true;}chunks.push(chunk);}
+        const data=Buffer.concat(chunks), info=detect(data,kind), key=crypto.randomBytes(32).toString("hex")+info.ext;
+        const dir=path.resolve(mediaDir,"messages"), file=path.join(dir,key), now=Date.now();
+        await fs.mkdir(dir,{recursive:true,mode:0o700});
+        await fs.writeFile(file,data,{flag:"wx",mode:0o600});
+        try {
+          const result=sql(`INSERT INTO media_files
+            (owner_id,storage_key,original_name,media_type,mime_type,size_bytes,sha256,width,height,status,created_at,updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,'ready',?,?)`).run(user.id,"messages/"+key,"file"+info.ext,kind,info.mime,data.length,crypto.createHash("sha256").update(data).digest("hex"),info.width,info.height,now,now);
+          json(res,201,{ok:true,mediaId:Number(result.lastInsertRowid),mediaType:kind,mimeType:info.mime,sizeBytes:data.length},cors);
+        } catch(e){await fs.unlink(file).catch(()=>{});throw e;}
+        return true;
+      }
+      if(match && (req.method==="GET"||req.method==="HEAD")) {
+        const id=Number(match[1]);
+        const row=sql(`SELECT f.storage_key,f.mime_type,f.size_bytes,f.sha256
+          FROM media_files f JOIN message_attachments a ON a.media_id=f.id
+          JOIN messages m ON m.id=a.message_id JOIN members mb ON mb.chat_id=m.chat_id
+          WHERE f.id=? AND f.status='ready' AND mb.user_id=?`).get(id,userId);
+        if(!row){json(res,404,{ok:false,code:"not_found",error:"Файл не найден."},cors);return true;}
+        const file=path.resolve(mediaDir,row.storage_key), root=path.resolve(mediaDir)+path.sep;
+        if(!file.startsWith(root)){json(res,404,{ok:false,code:"not_found",error:"Файл не найден."},cors);return true;}
+        const stat=await fs.stat(file);
+        const headers={"Content-Type":row.mime_type,"Accept-Ranges":"bytes","Cache-Control":"private, max-age=60","ETag":'"'+row.sha256+'"',"X-Content-Type-Options":"nosniff","Content-Security-Policy":"default-src 'none'; sandbox",...cors};
+        let start=0,end=stat.size-1,status=200;
+        const range=req.headers.range;
+        if(range) {
+          const parsed=/^bytes=(\d*)-(\d*)$/.exec(range);
+          if(!parsed || (!parsed[1] && !parsed[2])) {
+            json(res,416,{ok:false,code:"invalid_range",error:"Некорректный диапазон."},{...cors,"Content-Range":"bytes */"+stat.size});return true;
+          }
+          if(!parsed[1]) {
+            const suffix=Number(parsed[2]);
+            if(!suffix){json(res,416,{ok:false,code:"invalid_range",error:"Некорректный диапазон."},{...cors,"Content-Range":"bytes */"+stat.size});return true;}
+            start=Math.max(0,stat.size-suffix);
+          } else {
+            start=Number(parsed[1]);
+            end=parsed[2]?Math.min(Number(parsed[2]),stat.size-1):stat.size-1;
+          }
+          if(start>=stat.size || end<start) {
+            json(res,416,{ok:false,code:"invalid_range",error:"Диапазон вне файла."},{...cors,"Content-Range":"bytes */"+stat.size});return true;
+          }
+          status=206;headers["Content-Range"]="bytes "+start+"-"+end+"/"+stat.size;
+        }
+        headers["Content-Length"]=end-start+1;
+        res.writeHead(status,headers);
+        if(req.method==="HEAD"){res.end();return true;}
+        await new Promise((resolve,reject)=>{
+          const input=streamFs.createReadStream(file,{start,end});
+          input.on("error",reject);res.on("close",resolve);res.on("finish",resolve);input.pipe(res);
+        });
+        return true;
+      }
+      json(res,405,{ok:false,code:"method_not_allowed",error:"Метод не поддерживается."},{...cors,Allow:upload?"POST, OPTIONS":"GET, HEAD, OPTIONS"});return true;
+    } catch(e) {
+      if(e instanceof MessageMediaError) json(res,e.status,{ok:false,code:e.code,error:e.message},cors);
+      else {console.error("Ошибка вложения:",e);json(res,500,{ok:false,error:"Не удалось обработать файл."},cors);}
+      return true;
+    }
+  };
+}
+module.exports={IMAGE_MAX,VIDEO_MAX,MessageMediaError,detect,createMessageMediaHandler};

@@ -126,6 +126,7 @@ function createMediaHandler({ db, mediaDir = process.env.XM_MEDIA_DIR || "", res
       return true;
     }
 
+    try {
       const groupAvatarMatch = /^\/media\/group-avatar\/(\d+)$/.exec(pathname);
       if (groupAvatarMatch) {
         const chatId = Number(groupAvatarMatch[1]);

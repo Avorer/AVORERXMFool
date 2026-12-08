@@ -448,6 +448,13 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     if (!["owner", "admin", "moderator"].includes(role)) throw new Fail("Недостаточно прав для этого действия.", "forbidden");
     return role;
   }
+  // приглашать (ссылки и добавление по нику) могут владелец, администраторы и модераторы, а обычные участники — если это включено в настройках
+  function requireGroupInviter(chat, me) {
+    const role = groupRole(chat.id, me.id);
+    if (["owner", "admin", "moderator"].includes(role)) return role;
+    if (sql("SELECT members_can_invite FROM group_settings WHERE chat_id = ?").get(chat.id)?.members_can_invite) return role;
+    throw new Fail("Приглашать в эту группу могут только владелец, администраторы и модераторы.", "forbidden");
+  }
   function requireCanSend(chat, me) {
     if (chat.type !== "group" || chat.systemKind) return;
     const settings = sql("SELECT admins_only FROM group_settings WHERE chat_id = ?").get(chat.id);
@@ -457,10 +464,11 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
   }
   function groupSummary(chat, me) {
     const role = groupRole(chat.id, me.id);
-    const settings = sql("SELECT admins_only FROM group_settings WHERE chat_id = ?").get(chat.id);
+    const settings = sql("SELECT admins_only, members_can_invite FROM group_settings WHERE chat_id = ?").get(chat.id);
     const avatar = sql("SELECT media_id FROM group_avatars WHERE chat_id = ?").get(chat.id);
     return { id: chat.id, type: "group", name: chat.name, role,
       adminsOnly: !!settings?.admins_only,
+      membersCanInvite: !!settings?.members_can_invite,
       avatarUrl: avatar ? "/media/group-avatar/" + chat.id + "?v=" + avatar.media_id : null };
   }
   function notifyGroupUpdated(chatId) {
@@ -823,7 +831,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
 
     createInvite(ws, me, data) {
       const chat = myGroup(me, data.chatId);
-      requireGroupManager(chat, me);
+      requireGroupInviter(chat, me);
       const hours = data.expiresInHours;
       const maxUses = data.maxUses;
 
@@ -937,7 +945,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
 
     invite(ws, me, data) {
       const chat = myGroup(me, data.chatId);
-      requireGroupManager(chat, me);
+      requireGroupInviter(chat, me);
       const user = findUser(data.login);
       if (memberIds(chat.id).includes(user.id)) throw new Fail(user.login + " уже в группе.");
       sql("INSERT INTO members (chat_id, user_id) VALUES (?, ?)").run(chat.id, user.id);
@@ -965,11 +973,18 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
 
     updateGroupSettings(ws, me, data) {
       const chat = myGroup(me, data.chatId);
-      requireGroupAdmin(chat, me);
-      if (typeof data.adminsOnly !== "boolean") throw new Fail("Укажи режим отправки сообщений.");
-      sql("UPDATE group_settings SET admins_only = ?, updated_at = ? WHERE chat_id = ?").run(data.adminsOnly ? 1 : 0, Date.now(), chat.id);
+      const changesSending = data.adminsOnly !== undefined, changesInviting = data.membersCanInvite !== undefined;
+      if (!changesSending && !changesInviting) throw new Fail("Укажи режим отправки сообщений.");
+      if (changesSending && typeof data.adminsOnly !== "boolean") throw new Fail("Укажи режим отправки сообщений.");
+      if (changesInviting && typeof data.membersCanInvite !== "boolean") throw new Fail("Укажи, могут ли обычные участники приглашать.");
+      // право на отправку меняют владелец и администраторы, право приглашать — ещё и модераторы; проверяем всё до записи
+      if (changesSending) requireGroupAdmin(chat, me);
+      if (changesInviting) requireGroupManager(chat, me);
+      if (changesSending) sql("UPDATE group_settings SET admins_only = ?, updated_at = ? WHERE chat_id = ?").run(data.adminsOnly ? 1 : 0, Date.now(), chat.id);
+      if (changesInviting) sql("UPDATE group_settings SET members_can_invite = ?, updated_at = ? WHERE chat_id = ?").run(data.membersCanInvite ? 1 : 0, Date.now(), chat.id);
       notifyGroupUpdated(chat.id);
-      return { adminsOnly: data.adminsOnly };
+      const current = sql("SELECT admins_only, members_can_invite FROM group_settings WHERE chat_id = ?").get(chat.id);
+      return { adminsOnly: !!current?.admins_only, membersCanInvite: !!current?.members_can_invite };
     },
 
     removeGroupMember(ws, me, data) {
@@ -1022,6 +1037,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       const online = onlineIds();
       const rows = sql("SELECT u.id, u.login, u.last_seen FROM members m JOIN users u ON u.id = m.user_id WHERE m.chat_id = ? ORDER BY CASE (SELECT role FROM group_roles gr WHERE gr.chat_id=m.chat_id AND gr.user_id=m.user_id) WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 WHEN 'moderator' THEN 2 ELSE 3 END, u.login").all(chat.id);
       return { name: chat.name, adminsOnly: !!sql("SELECT admins_only FROM group_settings WHERE chat_id = ?").get(chat.id)?.admins_only,
+        membersCanInvite: !!sql("SELECT members_can_invite FROM group_settings WHERE chat_id = ?").get(chat.id)?.members_can_invite,
         members: rows.map(u => ({ login: u.login, role: groupRole(chat.id, u.id),
           online: online.has(u.id), lastSeen: u.last_seen ?? null })) };
     },

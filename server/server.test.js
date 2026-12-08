@@ -1705,3 +1705,76 @@ test("роли группы, настройки, ограничения отпр
   const bobGroups = await bob.req("groups");
   assert.equal(bobGroups.groups.find(group => group.id === second.chat.id).role, "owner");
 });
+
+test("обычные участники приглашают только когда это включено; переключают владелец, администратор и модератор", async t => {
+  const { url } = await setup(t);
+  const alice = await signIn(url, "alice"), bob = await signIn(url, "bob"), carol = await signIn(url, "carol");
+  const made = await alice.req("createGroup", { name: "Приглашения" }), chatId = made.chat.id;
+  assert.strictEqual(made.chat.membersCanInvite, false);
+  assert.ok((await alice.req("invite", { chatId, login: "bob" })).ok);
+  assert.ok((await alice.req("invite", { chatId, login: "carol" })).ok);
+  assert.ok((await alice.req("setGroupRole", { chatId, login: "carol", role: "moderator" })).ok);
+
+  // по умолчанию обычный участник не может ни создать ссылку, ни добавить по нику
+  assert.strictEqual((await bob.req("createInvite", { chatId })).code, "forbidden");
+  assert.strictEqual((await bob.req("invite", { chatId, login: "alice" })).code, "forbidden");
+  // обычный участник не может переключить настройку
+  assert.strictEqual((await bob.req("updateGroupSettings", { chatId, membersCanInvite: true })).code, "forbidden");
+
+  // модератор может переключить настройку, но не «писать могут только администраторы»
+  assert.strictEqual((await carol.req("updateGroupSettings", { chatId, adminsOnly: true })).code, "forbidden");
+  const on = await carol.req("updateGroupSettings", { chatId, membersCanInvite: true });
+  assert.ok(on.ok, on.error);
+  assert.deepStrictEqual([on.adminsOnly, on.membersCanInvite], [false, true]);
+  // отказ по одному из полей ничего не записывает
+  assert.strictEqual((await carol.req("updateGroupSettings", { chatId, adminsOnly: true, membersCanInvite: false })).code, "forbidden");
+  assert.strictEqual((await alice.req("members", { chatId })).membersCanInvite, true);
+
+  // событие приходит всем участникам с актуальной настройкой
+  await pause();
+  const event = bob.events.filter(e => e.type === "group_updated").pop();
+  assert.strictEqual(event.chat.membersCanInvite, true);
+  assert.strictEqual(event.chat.role, "member");
+  assert.strictEqual((await bob.req("groups")).groups.find(g => g.id === chatId).membersCanInvite, true);
+
+  // теперь обычный участник создаёт ссылку и добавляет по нику, но список ссылок и отзыв остаются за администраторами
+  const link = await bob.req("createInvite", { chatId });
+  assert.ok(link.ok, link.error);
+  assert.strictEqual((await bob.req("listInvites", { chatId })).code, "forbidden");
+  assert.strictEqual((await bob.req("revokeInvite", { chatId, inviteId: 1 })).code, "forbidden");
+  assert.strictEqual((await bob.req("setGroupRole", { chatId, login: "carol", role: "member" })).code, "forbidden");
+
+  // выключили — права снова нет
+  assert.ok((await alice.req("updateGroupSettings", { chatId, membersCanInvite: false })).ok);
+  assert.strictEqual((await bob.req("createInvite", { chatId })).code, "forbidden");
+
+  // неверный тип и пустой запрос
+  assert.ok(!(await alice.req("updateGroupSettings", { chatId, membersCanInvite: "yes" })).ok);
+  assert.ok(!(await alice.req("updateGroupSettings", { chatId })).ok);
+});
+
+test("добавление по нику обычным участником работает при включённой настройке", async t => {
+  const { url, db } = await setup(t);
+  db.prepare("INSERT INTO users (login, password, created_at) VALUES ('dave', 'x', ?)").run(Date.now());
+  const alice = await signIn(url, "alice"), bob = await signIn(url, "bob");
+  const chatId = (await alice.req("createGroup", { name: "По нику" })).chat.id;
+  assert.ok((await alice.req("invite", { chatId, login: "bob" })).ok);
+  assert.strictEqual((await bob.req("invite", { chatId, login: "dave" })).code, "forbidden");
+  assert.ok((await alice.req("updateGroupSettings", { chatId, membersCanInvite: true })).ok);
+  assert.ok((await bob.req("invite", { chatId, login: "dave" })).ok);
+  assert.ok((await alice.req("members", { chatId })).members.some(m => m.login === "dave"));
+});
+
+test("миграция добавляет столбец members_can_invite в старую базу", () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "avorerxm-migrate-")), "old.db");
+  let db = openDb(file);
+  db.exec("ALTER TABLE group_settings DROP COLUMN members_can_invite");
+  db.prepare("INSERT INTO chats (type, name) VALUES ('group', 'Старая')").run();
+  db.prepare("INSERT INTO group_settings (chat_id, admins_only, updated_at) VALUES (1, 1, 1)").run();
+  db.close();
+  db = openDb(file);
+  const row = db.prepare("SELECT admins_only, members_can_invite FROM group_settings WHERE chat_id = 1").get();
+  assert.deepStrictEqual([row.admins_only, row.members_can_invite], [1, 0]);
+  db.close();
+  fs.rmSync(path.dirname(file), { recursive: true, force: true });
+});

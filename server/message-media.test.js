@@ -9,7 +9,8 @@ const { openDb } = require("./db");
 const { createMessageMediaHandler, detect, IMAGE_MAX, VIDEO_MAX } = require("./message-media");
 
 const ORIGIN = "https://xm.avorerxml.ru";
-function mp4() { const b=Buffer.alloc(16); b.writeUInt32BE(16,0); b.write("ftyp",4); b.write("isom",8); return b; }\nfunction mov() { const b=Buffer.alloc(16); b.writeUInt32BE(16,0); b.write("ftyp",4); b.write("qt  ",8); return b; }
+function mp4() { const b=Buffer.alloc(16); b.writeUInt32BE(16,0); b.write("ftyp",4); b.write("isom",8); return b; }
+function mov() { const b=Buffer.alloc(16); b.writeUInt32BE(16,0); b.write("ftyp",4); b.write("qt  ",8); return b; }
 test("распознаются поддерживаемые фото и видео по сигнатуре", () => {
   const png=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p1sAAAAASUVORK5CYII=","base64");
   assert.equal(detect(png,"image").mime,"image/png");

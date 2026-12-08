@@ -86,7 +86,7 @@ function sendJson(res, status, data, headers = {}) {
   res.end(JSON.stringify(data));
 }
 
-function createMediaHandler({ db, mediaDir = process.env.XM_MEDIA_DIR || "", resolveSession, allowedOrigins = [], onGroupAvatarChanged = () => {} }) {
+function createMediaHandler({ db, mediaDir = process.env.XM_MEDIA_DIR || "", resolveSession, allowedOrigins = [], onGroupAvatarChanged = () => {}, isInviteValid = () => false }) {
   const sql = query => db.prepare(query);
 
   return async function handleMedia(req, res, url) {
@@ -132,7 +132,9 @@ function createMediaHandler({ db, mediaDir = process.env.XM_MEDIA_DIR || "", res
         const chatId = Number(groupAvatarMatch[1]);
         const chat = sql("SELECT id FROM chats WHERE id = ? AND type = 'group' AND NOT EXISTS (SELECT 1 FROM system_chats WHERE chat_id = chats.id)").get(chatId);
         const member = chat && sql("SELECT 1 FROM members WHERE chat_id = ? AND user_id = ?").get(chatId, user.id);
-        if (!chat || !member) {
+        // тот, кому дали действующую ссылку-приглашение, может посмотреть аватарку группы до вступления (только чтение)
+        const byInvite = chat && !member && (req.method === "GET" || req.method === "HEAD") && isInviteValid(url.searchParams.get("invite"), chatId);
+        if (!chat || (!member && !byInvite)) {
           sendJson(res, 404, { ok: false, code: "not_found", error: "Аватарка группы не найдена." }, cors); return true;
         }
         const role = sql("SELECT role FROM group_roles WHERE chat_id = ? AND user_id = ?").get(chatId, user.id)?.role || "member";

@@ -1705,3 +1705,58 @@ test("роли группы, настройки, ограничения отпр
   const bobGroups = await bob.req("groups");
   assert.equal(bobGroups.groups.find(group => group.id === second.chat.id).role, "owner");
 });
+
+test("checkInvite отдаёт ссылку на аватарку группы только когда она есть", async t => {
+  const { url, db } = await setup(t);
+  const a = await signIn(url, "alice");
+  const b = await signIn(url, "bob");
+  const chat = (await a.req("createGroup", { name: "Avatar Invite" })).chat;
+  const token = new URL((await a.req("createInvite", { chatId: chat.id })).url).searchParams.get("invite");
+  assert.strictEqual((await b.req("checkInvite", { token })).chat.avatarUrl, null);
+
+  const media = Number(db.prepare(`INSERT INTO media_files (owner_id, storage_key, original_name, media_type, mime_type, size_bytes, status, created_at, updated_at)
+    VALUES (1, 'group-avatars/x.png', 'x.png', 'image', 'image/png', 10, 'ready', 1, 1)`).run().lastInsertRowid);
+  db.prepare("INSERT INTO group_avatars (chat_id, media_id, updated_at) VALUES (?, ?, 1)").run(chat.id, media);
+  const preview = await b.req("checkInvite", { token });
+  assert.strictEqual(preview.chat.avatarUrl, "/media/group-avatar/" + chat.id + "?v=" + media + "&invite=" + token);
+});
+
+test("по действующей ссылке-приглашению аватарку группы видно до вступления, но не изменить", async t => {
+  const db = openDb(":memory:");
+  for (const login of ["alice", "bob"]) {
+    db.prepare("INSERT INTO users (login, password, created_at) VALUES (?, ?, ?)").run(login, await hashPassword("password-" + login), Date.now());
+  }
+  const mediaDir = fs.mkdtempSync(path.join(os.tmpdir(), "avorerxm-invite-avatar-"));
+  const app = createServer({ db, mediaDir, allowedOrigins: [ORIGIN], emailCodeSecret: "test-only-email-code-secret", sendEmail: async () => {} });
+  await new Promise(done => app.server.listen(0, "127.0.0.1", done));
+  t.after(() => { app.close(); fs.rmSync(mediaDir, { recursive: true, force: true }); });
+  const port = app.server.address().port, url = "ws://127.0.0.1:" + port + "/ws", http = path => "http://127.0.0.1:" + port + path;
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p1sAAAAASUVORK5CYII=", "base64");
+  const call = (path, token, options = {}) => fetch(http(path), { ...options, headers: { Origin: ORIGIN, Authorization: "Bearer " + token } });
+
+  const alice = await signIn(url, "alice"), bob = await signIn(url, "bob");
+  const chat = (await alice.req("createGroup", { name: "Invite Avatar" })).chat;
+  const token = new URL((await alice.req("createInvite", { chatId: chat.id })).url).searchParams.get("invite");
+  assert.strictEqual((await alice.req("checkInvite", { token })).chat.avatarUrl, null);
+
+  assert.strictEqual((await call("/media/group-avatar/" + chat.id, alice.token, { method: "POST", body: png })).status, 201);
+  const preview = await bob.req("checkInvite", { token });
+  assert.ok(preview.ok, preview.error);
+  assert.match(preview.chat.avatarUrl, new RegExp("^/media/group-avatar/" + chat.id + "\\?v=\\d+&invite=" + token + "$"));
+
+  const seen = await call(preview.chat.avatarUrl, bob.token);
+  assert.strictEqual(seen.status, 200);
+  assert.deepStrictEqual(Buffer.from(await seen.arrayBuffer()), png);
+
+  assert.strictEqual((await call("/media/group-avatar/" + chat.id, bob.token)).status, 404, "без ссылки посторонний аватарку не видит");
+  assert.strictEqual((await call("/media/group-avatar/" + chat.id + "?invite=" + "A".repeat(43), bob.token)).status, 404, "чужой токен не подходит");
+  assert.strictEqual((await call(preview.chat.avatarUrl, bob.token, { method: "POST", body: png })).status, 404, "записывать по ссылке нельзя");
+  assert.strictEqual((await call(preview.chat.avatarUrl, bob.token, { method: "DELETE" })).status, 404, "удалять по ссылке нельзя");
+
+  const other = (await alice.req("createGroup", { name: "Other Group" })).chat;
+  assert.strictEqual((await call("/media/group-avatar/" + other.id + "?invite=" + token, bob.token)).status, 404, "ссылка действует только на свою группу");
+
+  const listed = await alice.req("listInvites", { chatId: chat.id });
+  assert.ok((await alice.req("revokeInvite", { chatId: chat.id, inviteId: listed.invites[0].id })).ok);
+  assert.strictEqual((await call(preview.chat.avatarUrl, bob.token)).status, 404, "отозванная ссылка аватар не открывает");
+});

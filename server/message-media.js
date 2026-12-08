@@ -26,9 +26,9 @@ function detect(buffer, kind) {
   }
   if (kind === "video") {
     if (buffer.length > VIDEO_MAX) throw new MessageMediaError("Видео должно быть не больше 90 МБ.", 413, "invalid_size");
-    if (buffer.length>=12 && buffer.toString("ascii",4,8)==="ftyp") return {mime:"video/mp4",ext:".mp4",width:null,height:null};
+    // Apple QuickTime MOV: ISO-BMFF ftyp box с major brand "qt  ". Проверяем до общего MP4,\n    // поскольку MOV использует ту же структуру контейнера, но другой MIME-тип.\n    if (buffer.length>=12 && buffer.toString("ascii",4,8)==="ftyp" && buffer.toString("ascii",8,12)==="qt  ") return {mime:"video/quicktime",ext:".mov",width:null,height:null};\n    if (buffer.length>=12 && buffer.toString("ascii",4,8)==="ftyp") return {mime:"video/mp4",ext:".mp4",width:null,height:null};
     if (buffer.length>=4 && buffer[0]===0x1a && buffer[1]===0x45 && buffer[2]===0xdf && buffer[3]===0xa3) return {mime:"video/webm",ext:".webm",width:null,height:null};
-    throw new MessageMediaError("Поддерживаются видео MP4 и WebM.",415,"unsupported_format");
+    throw new MessageMediaError("Поддерживаются видео MOV, MP4 и WebM.",415,"unsupported_format");
   }
   throw new MessageMediaError("Неизвестный тип файла.");
 }

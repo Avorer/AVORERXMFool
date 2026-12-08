@@ -113,6 +113,7 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
     CREATE TABLE IF NOT EXISTS group_settings (
       chat_id INTEGER PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
       admins_only INTEGER NOT NULL DEFAULT 0 CHECK (admins_only IN (0, 1)),
+      members_can_invite INTEGER NOT NULL DEFAULT 0 CHECK (members_can_invite IN (0, 1)),
       updated_at INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS group_roles (
@@ -277,6 +278,10 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
       AND NOT EXISTS (SELECT 1 FROM system_chats sc WHERE sc.chat_id = c.id)
     GROUP BY m.chat_id;
   `);
+  // у баз, созданных до настройки «обычные участники могут приглашать», столбца ещё нет; по умолчанию приглашать нельзя
+  if (!db.prepare("PRAGMA table_info(group_settings)").all().some(column => column.name === "members_can_invite")) {
+    db.exec("ALTER TABLE group_settings ADD COLUMN members_can_invite INTEGER NOT NULL DEFAULT 0");
+  }
   const messageColumns = db.prepare("PRAGMA table_info(messages)").all();
   if (!messageColumns.some(column => column.name === "forwarded_from_login")) {
     db.exec("ALTER TABLE messages ADD COLUMN forwarded_from_login TEXT");

@@ -10,12 +10,14 @@ const { createMessageMediaHandler, detect, IMAGE_MAX, VIDEO_MAX } = require("./m
 
 const ORIGIN = "https://xm.avorerxml.ru";
 function mp4() { const b=Buffer.alloc(16); b.writeUInt32BE(16,0); b.write("ftyp",4); b.write("isom",8); return b; }
+function mov() { const b=Buffer.alloc(16); b.writeUInt32BE(16,0); b.write("ftyp",4); b.write("qt  ",8); return b; }
 test("распознаются поддерживаемые фото и видео по сигнатуре", () => {
   const png=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p1sAAAAASUVORK5CYII=","base64");
   assert.equal(detect(png,"image").mime,"image/png");
   assert.equal(detect(mp4(),"video").mime,"video/mp4");
+  assert.deepEqual(detect(mov(),"video"),{mime:"video/quicktime",ext:".mov",width:null,height:null});
   assert.throws(()=>detect(Buffer.from("html"),"image"),/Поддерживаются фото/);
-  assert.throws(()=>detect(Buffer.from("html"),"video"),/Поддерживаются видео/);
+  assert.throws(()=>detect(Buffer.from("html"),"video"),/Поддерживаются видео MOV, MP4 и WebM/);
   assert.throws(()=>detect(Buffer.alloc(IMAGE_MAX+1),"image"),/20 МБ/);
   assert.throws(()=>detect(Buffer.alloc(VIDEO_MAX+1),"video"),/90 МБ/);
 });

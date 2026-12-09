@@ -502,8 +502,9 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       };
     }
     if (chat.type === "group") return groupSummary(chat, me);
-    const peer = sql("SELECT u.login FROM members m JOIN users u ON u.id = m.user_id WHERE m.chat_id = ? AND m.user_id != ?").get(chat.id, me.id);
-    return { id: chat.id, type: "dm", name: peer ? peer.login : "удалён" };
+    const peer = sql("SELECT u.login, u.account_type AS accountType FROM members m JOIN users u ON u.id = m.user_id WHERE m.chat_id = ? AND m.user_id != ?").get(chat.id, me.id);
+    const isAiChat = peer?.accountType === "ai";
+    return { id: chat.id, type: "dm", name: isAiChat ? "ИИ Асистент" : peer ? peer.login : "удалён", ...(isAiChat ? { login: peer.login, isAiChat: true } : {}) };
   }
 
   const MESSAGE = `SELECT m.id, m.chat_id AS chatId, m.sender_id AS senderId,

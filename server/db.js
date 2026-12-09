@@ -25,6 +25,28 @@ async function checkPassword(password, stored) {
   return crypto.timingSafeEqual(key, expected);
 }
 
+function ensureAiChat(db, userId) {
+  const account = db.prepare("SELECT account_type FROM users WHERE id = ?").get(userId);
+  if (!account || account.account_type === "ai") return null;
+  const bot = db.prepare("SELECT id FROM users WHERE login = 'axmlai' AND account_type = 'ai'").get();
+  if (!bot) return null;
+
+  const key = Math.min(userId, bot.id) + ":" + Math.max(userId, bot.id);
+  let chat = db.prepare("SELECT id FROM chats WHERE dm_key = ?").get(key);
+  let chatId = chat?.id;
+  if (!chatId) {
+    chatId = Number(db.prepare("INSERT INTO chats (type, dm_key) VALUES ('dm', ?)").run(key).lastInsertRowid);
+  }
+
+  const addMember = db.prepare("INSERT OR IGNORE INTO members (chat_id, user_id) VALUES (?, ?)");
+  addMember.run(chatId, userId);
+  addMember.run(chatId, bot.id);
+  const addRead = db.prepare("INSERT OR IGNORE INTO chat_reads (chat_id, user_id, last_read_message_id) VALUES (?, ?, 0)");
+  addRead.run(chatId, userId);
+  addRead.run(chatId, bot.id);
+  return chatId;
+}
+
 function ensureUserSystemChats(db, userId) {
   const account = db.prepare("SELECT account_type FROM users WHERE id = ?").get(userId);
   if (account?.account_type === "ai") return null;
@@ -61,7 +83,9 @@ function ensureUserSystemChats(db, userId) {
   db.prepare("INSERT OR IGNORE INTO chat_reads (chat_id, user_id, last_read_message_id) VALUES (?, ?, 0)")
     .run(favoritesChatId, userId);
 
-  return { infoChatId, favoritesChatId };
+  const aiChatId = ensureAiChat(db, userId);
+
+  return { infoChatId, favoritesChatId, aiChatId };
 }
 
 function ensureSystemChats(db) {

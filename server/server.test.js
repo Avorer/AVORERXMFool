@@ -3,6 +3,7 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const WebSocket = require("ws");
 const { openDb, ensureSystemChats, hashPassword } = require("./db");
@@ -1777,4 +1778,67 @@ test("миграция добавляет столбец members_can_invite в �
   assert.deepStrictEqual([row.admins_only, row.members_can_invite], [1, 0]);
   db.close();
   fs.rmSync(path.dirname(file), { recursive: true, force: true });
+});
+
+
+test("локальный ИИ — отдельный аккаунт, очередь заданий и ответы через защищённый мост", async t => {
+  const { db, url } = await setup(t);
+  const token = crypto.randomBytes(32).toString("base64url");
+  const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
+  const botHash = await hashPassword(crypto.randomBytes(32).toString("hex"));
+  const botId = Number(db.prepare(
+    "INSERT INTO users (login, password, created_at, account_type) VALUES ('axmlai', ?, ?, 'ai')"
+  ).run(botHash, Date.now()).lastInsertRowid);
+  db.prepare("INSERT INTO ai_bridge_tokens (user_id, token_hash, created_at) VALUES (?, ?, ?)")
+    .run(botId, tokenHash, Date.now());
+
+  ensureSystemChats(db);
+  assert.strictEqual(db.prepare("SELECT COUNT(*) AS n FROM members m JOIN system_chats s ON s.chat_id = m.chat_id WHERE m.user_id = ?").get(botId).n, 0);
+
+  const alice = await client(url);
+  const login = await alice.req("login", { login: "alice", password: "password-alice" });
+  assert.ok(login.ok, login.error);
+
+  const botClient = await client(url);
+  const blockedBotLogin = await botClient.req("login", { login: "axmlai", password: "not-the-random-password" });
+  assert.strictEqual(blockedBotLogin.ok, false);
+  await botClient.close();
+
+  const found = await alice.req("users", { query: "axmlai" });
+  assert.ok(found.users.some(user => user.login === "axmlai"));
+
+  const opened = await alice.req("openDm", { login: "axmlai" });
+  assert.ok(opened.ok, opened.error);
+  const sent = await alice.req("send", { chatId: opened.chat.id, text: "Привет, локальный ИИ!" });
+  assert.ok(sent.ok, sent.error);
+  assert.strictEqual(db.prepare("SELECT COUNT(*) AS n FROM ai_jobs WHERE chat_id = ?").get(opened.chat.id).n, 1);
+
+  const base = "http://127.0.0.1:" + new URL(url).port;
+  const unauthorized = await fetch(base + "/ai/next");
+  assert.strictEqual(unauthorized.status, 401);
+
+  const claimed = await fetch(base + "/ai/next", { headers: { Authorization: "Bearer " + token } });
+  assert.strictEqual(claimed.status, 200);
+  const payload = await claimed.json();
+  assert.ok(payload.job);
+  assert.strictEqual(payload.job.messages[payload.job.messages.length - 1].content, "Привет, локальный ИИ!");
+  assert.strictEqual(payload.job.messages[payload.job.messages.length - 1].role, "user");
+
+  const posted = await fetch(base + "/ai/reply", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+    body: JSON.stringify({ jobId: payload.job.id, text: "Привет! Я работаю локально." })
+  });
+  assert.strictEqual(posted.status, 200);
+  const result = await posted.json();
+  assert.ok(result.ok);
+
+  const history = await alice.req("open", { chatId: opened.chat.id });
+  assert.ok(history.messages.some(message => message.from === "axmlai" && message.text === "Привет! Я работаю локально."));
+  assert.strictEqual(db.prepare("SELECT status FROM ai_jobs WHERE id = ?").get(payload.job.id).status, "done");
+
+  db.prepare("UPDATE ai_bridge_tokens SET revoked_at = ? WHERE user_id = ?").run(Date.now(), botId);
+  const revoked = await fetch(base + "/ai/next", { headers: { Authorization: "Bearer " + token } });
+  assert.strictEqual(revoked.status, 401);
+  await alice.close();
 });

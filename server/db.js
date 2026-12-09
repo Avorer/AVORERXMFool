@@ -26,6 +26,8 @@ async function checkPassword(password, stored) {
 }
 
 function ensureUserSystemChats(db, userId) {
+  const account = db.prepare("SELECT account_type FROM users WHERE id = ?").get(userId);
+  if (account?.account_type === "ai") return null;
   const infoRow = db.prepare(`SELECT c.id FROM chats c
     JOIN system_chats sc ON sc.chat_id = c.id WHERE sc.kind = 'info'`).get();
   let infoChatId = infoRow?.id;
@@ -65,7 +67,7 @@ function ensureUserSystemChats(db, userId) {
 function ensureSystemChats(db) {
   db.exec("BEGIN IMMEDIATE");
   try {
-    const users = db.prepare("SELECT id FROM users ORDER BY id").all();
+    const users = db.prepare("SELECT id FROM users WHERE account_type != 'ai' ORDER BY id").all();
     for (const user of users) ensureUserSystemChats(db, user.id);
     if (!db.prepare("SELECT 1 FROM system_chats WHERE kind = 'info'").get()) {
       const id = Number(db.prepare(
@@ -91,7 +93,8 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       login TEXT NOT NULL UNIQUE,
       password TEXT NOT NULL,
-      created_at INTEGER NOT NULL
+      created_at INTEGER NOT NULL,
+      account_type TEXT NOT NULL DEFAULT 'user' CHECK (account_type IN ('user', 'ai'))
     );
     CREATE TABLE IF NOT EXISTS sessions (
       token_hash TEXT PRIMARY KEY,
@@ -291,6 +294,9 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
   }
 
   const userColumns = db.prepare("PRAGMA table_info(users)").all();
+  if (!userColumns.some(column => column.name === "account_type")) {
+    db.exec("ALTER TABLE users ADD COLUMN account_type TEXT NOT NULL DEFAULT 'user'");
+  }
   if (!userColumns.some(column => column.name === "last_seen")) {
     db.exec("ALTER TABLE users ADD COLUMN last_seen INTEGER");
   }
@@ -329,6 +335,27 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
 
     CREATE INDEX IF NOT EXISTS email_challenges_expiry
       ON email_challenges(expires_at);
+  `);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS ai_bridge_tokens (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+      token_hash TEXT NOT NULL UNIQUE,
+      created_at INTEGER NOT NULL,
+      revoked_at INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS ai_jobs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'processing', 'done', 'failed')),
+      created_at INTEGER NOT NULL,
+      claimed_at INTEGER,
+      lease_until INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS ai_jobs_pending ON ai_jobs(status, created_at);
   `);
 
   ensureSystemChats(db);

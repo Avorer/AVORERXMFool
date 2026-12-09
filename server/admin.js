@@ -1,6 +1,7 @@
 // Управление пользователями. Запускается только на твоём ПК:
 //   node admin.js add <login> | passwd <login> | del <login> | list
 const readline = require("node:readline");
+const crypto = require("node:crypto");
 const {
   openDb, ensureUserSystemChats, hashPassword, cleanLogin,
   validPassword, LOGIN_RE, PASSWORD_MIN
@@ -60,6 +61,44 @@ async function main() {
   } else if (action === "list") {
     const users = db.prepare("SELECT login FROM users ORDER BY login").all();
     console.log(users.length ? users.map(u => u.login).join("\n") : "Пользователей пока нет.");
+  } else if (action === "ai-create") {
+    const aiLogin = "axmlai";
+    const existing = db.prepare("SELECT id, account_type FROM users WHERE login = ?").get(aiLogin);
+    if (existing) throw new Error("Логин axmlai уже существует. Существующую учётную запись автоматически менять нельзя.");
+    const passwordHash = await hashPassword(crypto.randomBytes(48).toString("base64url"));
+    const token = crypto.randomBytes(32).toString("base64url");
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = db.prepare("INSERT INTO users (login, password, created_at, account_type) VALUES (?, ?, ?, 'ai')")
+        .run(aiLogin, passwordHash, Date.now());
+      db.prepare("INSERT INTO ai_bridge_tokens (user_id, token_hash, created_at) VALUES (?, ?, ?)")
+        .run(Number(result.lastInsertRowid), crypto.createHash("sha256").update(token).digest("hex"), Date.now());
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+    console.log("ИИ-аккаунт axmlai создан. Он не добавлен в Инфо и Избранное.");
+    console.log("Токен моста (сохрани его; повторно он не показывается):");
+    console.log(token);
+  } else if (action === "ai-token-rotate") {
+    const bot = db.prepare("SELECT id FROM users WHERE login = 'axmlai' AND account_type = 'ai'").get();
+    if (!bot) throw new Error("ИИ-аккаунт axmlai не найден.");
+    const token = crypto.randomBytes(32).toString("base64url");
+    db.prepare(`INSERT INTO ai_bridge_tokens (user_id, token_hash, created_at, revoked_at)
+      VALUES (?, ?, ?, NULL)
+      ON CONFLICT(user_id) DO UPDATE SET token_hash = excluded.token_hash,
+        created_at = excluded.created_at, revoked_at = NULL`)
+      .run(bot.id, crypto.createHash("sha256").update(token).digest("hex"), Date.now());
+    console.log("Новый токен моста axmlai создан. Предыдущий токен больше не действует.");
+    console.log("Сохрани токен; повторно он не показывается:");
+    console.log(token);
+  } else if (action === "ai-token-revoke") {
+    const bot = db.prepare("SELECT id FROM users WHERE login = 'axmlai' AND account_type = 'ai'").get();
+    if (!bot) throw new Error("ИИ-аккаунт axmlai не найден.");
+    db.prepare("UPDATE ai_bridge_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL")
+      .run(Date.now(), bot.id);
+    console.log("Токен моста axmlai отозван.");
   } else if (action === "add") {
     if (!LOGIN_RE.test(login)) throw new Error("Логин: 3–24 символа, латиница, цифры, точка, _ или -.");
     if (db.prepare("SELECT 1 FROM users WHERE login = ?").get(login)) throw new Error("Такой логин уже есть.");

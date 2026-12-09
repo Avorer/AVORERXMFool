@@ -502,8 +502,9 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       };
     }
     if (chat.type === "group") return groupSummary(chat, me);
-    const peer = sql("SELECT u.login FROM members m JOIN users u ON u.id = m.user_id WHERE m.chat_id = ? AND m.user_id != ?").get(chat.id, me.id);
-    return { id: chat.id, type: "dm", name: peer ? peer.login : "удалён" };
+    const peer = sql("SELECT u.login, u.account_type AS accountType FROM members m JOIN users u ON u.id = m.user_id WHERE m.chat_id = ? AND m.user_id != ?").get(chat.id, me.id);
+    const isAiChat = peer?.accountType === "ai";
+    return { id: chat.id, type: "dm", name: isAiChat ? "Локальный ИИ" : peer ? peer.login : "удалён", ...(isAiChat ? { login: peer.login, isAiChat: true } : {}) };
   }
 
   const MESSAGE = `SELECT m.id, m.chat_id AS chatId, m.sender_id AS senderId,
@@ -761,9 +762,18 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         JOIN members m ON m.chat_id = c.id
         LEFT JOIN system_chats sc ON sc.chat_id = c.id
         WHERE m.user_id = ? AND (c.type = 'dm' OR sc.kind = 'info')
-        ORDER BY unread DESC, lastMessageAt DESC,
-          CASE sc.kind WHEN 'info' THEN 0 WHEN 'favorites' THEN 1 ELSE 2 END,
-          c.id DESC`).all(me.id, me.id, me.id);
+        ORDER BY
+          CASE
+            WHEN sc.kind = 'info' THEN 0
+            WHEN sc.kind = 'favorites' THEN 1
+            WHEN EXISTS (
+              SELECT 1 FROM members ai_m
+              JOIN users ai_u ON ai_u.id = ai_m.user_id
+              WHERE ai_m.chat_id = c.id AND ai_m.user_id != ? AND ai_u.account_type = 'ai'
+            ) THEN 2
+            ELSE 3
+          END,
+          unread DESC, lastMessageAt DESC, c.id DESC`).all(me.id, me.id, me.id, me.id);
       return { dialogs: rows.map(row => ({
         ...describe(me, row),
         unread: row.unread, lastMessageId: row.lastMessageId, lastMessageAt: row.lastMessageAt, lastMessage: row.lastMessage

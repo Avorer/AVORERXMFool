@@ -81,6 +81,18 @@ async function main() {
     console.log("ИИ-аккаунт axmlai создан. Он не добавлен в Инфо и Избранное.");
     console.log("Токен моста (сохрани его; повторно он не показывается):");
     console.log(token);
+  } else if (action === "ai-token-rotate") {
+    const bot = db.prepare("SELECT id FROM users WHERE login = 'axmlai' AND account_type = 'ai'").get();
+    if (!bot) throw new Error("ИИ-аккаунт axmlai не найден.");
+    const token = crypto.randomBytes(32).toString("base64url");
+    db.prepare(`INSERT INTO ai_bridge_tokens (user_id, token_hash, created_at, revoked_at)
+      VALUES (?, ?, ?, NULL)
+      ON CONFLICT(user_id) DO UPDATE SET token_hash = excluded.token_hash,
+        created_at = excluded.created_at, revoked_at = NULL`)
+      .run(bot.id, crypto.createHash("sha256").update(token).digest("hex"), Date.now());
+    console.log("Новый токен моста axmlai создан. Предыдущий токен больше не действует.");
+    console.log("Сохрани токен; повторно он не показывается:");
+    console.log(token);
   } else if (action === "ai-token-revoke") {
     const bot = db.prepare("SELECT id FROM users WHERE login = 'axmlai' AND account_type = 'ai'").get();
     if (!bot) throw new Error("ИИ-аккаунт axmlai не найден.");

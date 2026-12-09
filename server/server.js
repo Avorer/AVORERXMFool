@@ -12,6 +12,7 @@ const { sendEmail: sendEmailViaResend } = require("./email");
 const { createPushService } = require("./push");
 const { createMediaHandler } = require("./media");
 const { createMessageMediaHandler } = require("./message-media");
+const { createAiBridgeHandler } = require("./ai-bridge");
 
 const SESSION_MS = 30 * 24 * 3600 * 1000;
 const SESSION_REFRESH_MS = 24 * 3600 * 1000; // сеанс продлевается при использовании, но не чаще раза в сутки
@@ -308,12 +309,14 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     if (typeof token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
     return sql("SELECT u.id, u.login FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?").get(sha(token), Date.now()) || null;
   }});
+  let aiBridgeHandler = null;
   const server = http.createServer(async (req, res) => {
     let parsed;
     try { parsed = new URL(req.url, "http://x"); } catch (e) { res.writeHead(400).end(); return; }
     try {
       if (await mediaHandler(req, res, parsed)) return;
       if (await messageMediaHandler(req, res, parsed)) return;
+      if (aiBridgeHandler && await aiBridgeHandler(req, res, parsed)) return;
     } catch (error) {
       console.error("Ошибка HTTP-медиа:", error);
       if (!res.headersSent) res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" }).end(JSON.stringify({ ok: false, error: "Ошибка на сервере." }));
@@ -566,6 +569,25 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       readBy: { count: readers.length, total, readers }
     };
   }
+
+  aiBridgeHandler = createAiBridgeHandler({
+    db,
+    onReply({ chatId, messageId, botId, userId }) {
+      const chat = sql("SELECT id, type, name FROM chats WHERE id = ?").get(chatId);
+      const message = withReadReceipts(sql(MESSAGE + " WHERE m.id = ?").get(messageId));
+      if (!chat || !message) return;
+      for (const memberId of memberIds(chatId)) {
+        sendToUsers([memberId], {
+          type: "message",
+          message,
+          chat: describe({ id: memberId }, chat)
+        });
+      }
+      pushService.notify([userId], {
+        type: "message", chatId, senderName: "axmlai"
+      });
+    }
+  });
 
   function history(chatId, before) {
     const rows = sql(MESSAGE + " WHERE m.chat_id = ? AND m.id < ? ORDER BY m.id DESC LIMIT ?")
@@ -1195,6 +1217,14 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         throw error;
       }
 
+      const bot = chat.type === "dm"
+        ? sql("SELECT u.id FROM members m JOIN users u ON u.id = m.user_id WHERE m.chat_id = ? AND u.account_type = 'ai'").get(chat.id)
+        : null;
+      if (bot && bot.id !== me.id) {
+        sql("INSERT INTO ai_jobs (chat_id, user_id, message_id, created_at) VALUES (?, ?, ?, ?)")
+          .run(chat.id, me.id, messages[0].id, Date.now());
+      }
+
       const members = memberIds(chat.id);
       for (const message of messages) {
         for (const userId of members) {
@@ -1711,11 +1741,11 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       const login = cleanLogin(data.login), password = typeof data.password === "string" ? data.password : "";
       if (login.length > 24 || password.length > 128) throw new Fail("Неверный логин или пароль.");
       const forgive = attempt(ws, login);
-      const user = sql("SELECT id, login, password FROM users WHERE login = ?").get(login);
+      const user = sql("SELECT id, login, password, account_type FROM users WHERE login = ?").get(login);
       const ok = await checkPassword(password, user ? user.password : await dummyHash);
-      if (!user || !ok) throw new Fail("Неверный логин или пароль.");
+      if (!user || user.account_type === "ai" || !ok) throw new Fail("Неверный логин или пароль.");
       // пока проверяли пароль, его могли сменить или удалить пользователя
-      if (!sql("SELECT 1 FROM users WHERE id = ? AND password = ?").get(user.id, user.password)) throw new Fail("Неверный логин или пароль.");
+      if (!sql("SELECT 1 FROM users WHERE id = ? AND password = ? AND account_type = 'user'").get(user.id, user.password)) throw new Fail("Неверный логин или пароль.");
       forgive();
       return { login: user.login, token: openSession(ws, user.id) };
     }

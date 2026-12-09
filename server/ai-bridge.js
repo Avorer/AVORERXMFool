@@ -21,17 +21,14 @@ function createAiBridgeHandler({ db, onReply }) {
 
   function readJson(req, limit = 128 * 1024) {
     return new Promise((resolve, reject) => {
-      let body = "", size = 0;
+      let body = "", size = 0, tooLarge = false;
       req.on("data", chunk => {
         size += chunk.length;
-        if (size > limit) {
-          reject(new Error("body_too_large"));
-          req.destroy();
-          return;
-        }
-        body += chunk.toString("utf8");
+        if (size > limit) { tooLarge = true; return; }
+        if (!tooLarge) body += chunk.toString("utf8");
       });
       req.on("end", () => {
+        if (tooLarge) { reject(new Error("body_too_large")); return; }
         try { resolve(JSON.parse(body || "{}")); }
         catch (_) { reject(new Error("invalid_json")); }
       });

@@ -73,6 +73,8 @@ async function main() {
         .run(aiLogin, passwordHash, Date.now());
       db.prepare("INSERT INTO ai_bridge_tokens (user_id, token_hash, created_at) VALUES (?, ?, ?)")
         .run(Number(result.lastInsertRowid), crypto.createHash("sha256").update(token).digest("hex"), Date.now());
+      const users = db.prepare("SELECT id FROM users WHERE account_type != 'ai' ORDER BY id").all();
+      for (const user of users) ensureUserSystemChats(db, user.id);
       db.exec("COMMIT");
     } catch (error) {
       db.exec("ROLLBACK");

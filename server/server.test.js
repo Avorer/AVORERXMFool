@@ -1799,6 +1799,11 @@ test("локальный ИИ — отдельный аккаунт, очере�
   const login = await alice.req("login", { login: "alice", password: "password-alice" });
   assert.ok(login.ok, login.error);
 
+  const botClient = await client(url);
+  const blockedBotLogin = await botClient.req("login", { login: "axmlai", password: "not-the-random-password" });
+  assert.strictEqual(blockedBotLogin.ok, false);
+  await botClient.close();
+
   const found = await alice.req("users", { query: "axmlai" });
   assert.ok(found.users.some(user => user.login === "axmlai"));
 
@@ -1831,5 +1836,9 @@ test("локальный ИИ — отдельный аккаунт, очере�
   const history = await alice.req("open", { chatId: opened.chat.id });
   assert.ok(history.messages.some(message => message.from === "axmlai" && message.text === "Привет! Я работаю локально."));
   assert.strictEqual(db.prepare("SELECT status FROM ai_jobs WHERE id = ?").get(payload.job.id).status, "done");
+
+  db.prepare("UPDATE ai_bridge_tokens SET revoked_at = ? WHERE user_id = ?").run(Date.now(), botId);
+  const revoked = await fetch(base + "/ai/next", { headers: { Authorization: "Bearer " + token } });
+  assert.strictEqual(revoked.status, 401);
   await alice.close();
 });

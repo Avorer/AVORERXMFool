@@ -369,6 +369,22 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     }
   }
 
+  // Кто сейчас смотрит этот чат (вкладка открыта, видима и в фокусе), тому системный пуш не нужен:
+  // сообщение и так пришло по WebSocket. Отметку клиент обновляет раз в минуту, чтобы уснувшее устройство не глушило пуши.
+  const VIEWING_TTL_MS = 90 * 1000;
+  function viewingUserIds(chatId) {
+    const out = new Set(), now = Date.now();
+    for (const ws of wss.clients) {
+      if (ws.viewingChat === chatId && now - ws.viewingAt < VIEWING_TTL_MS && ws.userId) out.add(ws.userId);
+    }
+    return out;
+  }
+  function notifyUnlessViewing(userIds, payload) {
+    const viewing = viewingUserIds(Number(payload.chatId));
+    const rest = viewing.size ? userIds.filter(id => !viewing.has(id)) : userIds;
+    if (rest.length) pushService.notify(rest, payload);
+  }
+
   const onlineIds = () => new Set([...wss.clients].map(ws => sessionUser(ws)?.id).filter(Boolean));
 
   function broadcastPresence(userId, online) {
@@ -584,7 +600,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
           chat: describe({ id: memberId }, chat)
         });
       }
-      pushService.notify([userId], {
+      notifyUnlessViewing([userId], {
         type: "message", chatId, senderName: "axmlai"
       });
     }
@@ -677,6 +693,18 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         enabled: pushService.enabled,
         publicKey: pushService.publicKey
       };
+    },
+
+    // клиент сообщает, какой чат он сейчас показывает пользователю (chatId: null — никакой или окно не активно)
+    viewChat(ws, me, data) {
+      if (data.chatId === null || data.chatId === undefined) {
+        ws.viewingChat = null; ws.viewingAt = 0;
+        return { viewing: null };
+      }
+      const chat = myChat(me, data.chatId);
+      if (!chat) throw new Fail("Чат не найден.");
+      ws.viewingChat = chat.id; ws.viewingAt = Date.now();
+      return { viewing: chat.id };
     },
 
     pushSubscribe(ws, me, data) {
@@ -1249,7 +1277,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       // Push не содержит текст сообщения и отправляется один раз на всю отправку.
       const recipients = members.filter(userId => userId !== me.id);
       if (recipients.length) {
-        pushService.notify(recipients, {
+        notifyUnlessViewing(recipients, {
           type: "message",
           chatId: chat.id,
           senderName: me.login
@@ -1335,7 +1363,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         }
       }
       if (recipients.length) {
-        pushService.notify(recipients, {
+        notifyUnlessViewing(recipients, {
           type: "message", chatId: target.id, senderName: me.login
         });
       }

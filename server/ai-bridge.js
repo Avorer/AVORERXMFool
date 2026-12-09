@@ -66,7 +66,9 @@ function createAiBridgeHandler({ db, onReply }) {
       if (!job) { reply(res, 200, { job: null }); return true; }
       const history = sql(`SELECT m.text, u.account_type, u.login
         FROM messages m LEFT JOIN users u ON u.id = m.sender_id
-        WHERE m.chat_id = ? ORDER BY m.id DESC LIMIT 20`).all(job.chatId).reverse();
+        WHERE m.chat_id = ? AND m.id <= (
+          SELECT message_id FROM ai_jobs WHERE id = ?
+        ) ORDER BY m.id DESC LIMIT 20`).all(job.chatId, job.id).reverse();
       reply(res, 200, { job: {
         id: job.id,
         chatId: job.chatId,

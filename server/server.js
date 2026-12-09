@@ -1222,7 +1222,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         : null;
       if (bot && bot.id !== me.id) {
         sql("INSERT INTO ai_jobs (chat_id, user_id, message_id, created_at) VALUES (?, ?, ?, ?)")
-          .run(chat.id, me.id, messages[0].id, Date.now());
+          .run(chat.id, me.id, messages[messages.length - 1].id, Date.now());
       }
 
       const members = memberIds(chat.id);

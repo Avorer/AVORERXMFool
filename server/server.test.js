@@ -1842,3 +1842,47 @@ test("локальный ИИ — отдельный аккаунт, очере�
   assert.strictEqual(revoked.status, 401);
   await alice.close();
 });
+
+test("Push не отправляется тому, кто сейчас смотрит этот чат", async t => {
+  const deliveries = [];
+  const { url } = await setup(t, null, {
+    publicKey: testVapidKeys.publicKey,
+    privateKey: testVapidKeys.privateKey,
+    sendPush: async (subscription, payload) => { deliveries.push(JSON.parse(payload).chatId + ":" + subscription.endpoint); }
+  });
+  const alice = await signIn(url, "alice");
+  const bob = await signIn(url, "bob");
+  const carol = await signIn(url, "carol");
+  for (const [user, name] of [[bob, "bob"], [carol, "carol"]]) {
+    assert.ok((await user.req("pushSubscribe", { subscription: { endpoint: "https://fcm.googleapis.com/fcm/send/" + name, keys: testPushKeys } })).ok);
+  }
+  const dm = await alice.req("openDm", { login: "bob" });
+  const group = await alice.req("createGroup", { name: "Группа" });
+  assert.ok(group.ok, group.error);
+  await alice.req("invite", { chatId: group.chat.id, login: "bob" });
+
+  // чужой или несуществующий чат отметить нельзя
+  assert.strictEqual((await carol.req("viewChat", { chatId: dm.chat.id })).ok, false);
+
+  // bob смотрит диалог: пуша по нему нет, по другому чату есть
+  assert.ok((await bob.req("viewChat", { chatId: dm.chat.id })).ok);
+  await alice.req("send", { chatId: dm.chat.id, text: "раз" });
+  await alice.req("send", { chatId: group.chat.id, text: "два" });
+  await pause();
+  assert.deepStrictEqual(deliveries, [group.chat.id + ":https://fcm.googleapis.com/fcm/send/bob"]);
+
+  // bob ушёл из чата (chatId: null) — пуши снова идут
+  assert.ok((await bob.req("viewChat", { chatId: null })).ok);
+  await alice.req("send", { chatId: dm.chat.id, text: "три" });
+  await pause();
+  assert.strictEqual(deliveries.length, 2);
+
+  // отметка протухает, если клиент перестал её обновлять
+  assert.ok((await bob.req("viewChat", { chatId: dm.chat.id })).ok);
+  const realNow = Date.now;
+  Date.now = () => realNow() + 5 * 60 * 1000;
+  t.after(() => { Date.now = realNow; });
+  await alice.req("send", { chatId: dm.chat.id, text: "четыре" });
+  await pause();
+  assert.strictEqual(deliveries.length, 3);
+});

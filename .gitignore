@@ -4,3 +4,9 @@ server/config.json
 *.db
 *.db-wal
 *.db-shm
+
+# AVORERXM AI bridge local secrets and runtime state
+server/.venv-ai/
+server/.env
+server/.env.*
+server/reasoning.json

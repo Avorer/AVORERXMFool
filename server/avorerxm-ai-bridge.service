@@ -1,0 +1,23 @@
+[Unit]
+Description=AVORERXM OpenRouter AI Bridge
+After=network-online.target avorerxm.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=AVORERXMLserver2
+Group=AVORERXMLserver2
+WorkingDirectory=/home/AVORERXMLserver2/avorerxmfool/server
+EnvironmentFile=/etc/avorerxm-ai.env
+ExecStart=/home/AVORERXMLserver2/avorerxmfool/server/.venv-ai/bin/python /home/AVORERXMLserver2/avorerxmfool/server/openrouter_bridge.py
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/avorerxm-ai
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

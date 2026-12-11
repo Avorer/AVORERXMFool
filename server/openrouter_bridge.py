@@ -4,7 +4,6 @@
 import json
 import logging
 import os
-import random
 import time
 from pathlib import Path
 from typing import Any
@@ -13,12 +12,15 @@ from urllib.request import Request, urlopen
 
 from openai import APIStatusError, OpenAI
 
+from openrouter_rate_limit import retry_delay_seconds
+
 SERVER = os.environ.get("AVORERXM_AI_SERVER", "https://xm-api.avorerxml.ru").rstrip("/")
 BRIDGE_TOKEN = os.environ["AVORERXM_AI_TOKEN"].strip()
 OPENROUTER_API_KEY = os.environ["OPENROUTER_API_KEY"].strip()
 MODEL = os.environ.get("OPENROUTER_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free")
 BASE_URL = "https://openrouter.ai/api/v1"
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "3"))
+RATE_LIMIT_MAX_WAIT = int(os.environ.get("OPENROUTER_429_MAX_WAIT_SECONDS", "3600"))
 STATE_FILE = Path(os.environ.get("REASONING_STATE_FILE", "/var/lib/avorerxm-ai/reasoning.json"))
 SYSTEM_PROMPT = (
     "Ты ИИ-ассистент мессенджера AVORERXM. Отвечай на русском языке, "
@@ -158,6 +160,8 @@ def main() -> None:
         raise SystemExit("Переменная AVORERXM_AI_TOKEN пустая")
     if not OPENROUTER_API_KEY:
         raise SystemExit("Переменная OPENROUTER_API_KEY пустая")
+    if RATE_LIMIT_MAX_WAIT < 1:
+        raise SystemExit("OPENROUTER_429_MAX_WAIT_SECONDS должен быть не меньше 1")
 
     state = load_state()
     log.info("AVORERXM OpenRouter Bridge запущен")
@@ -177,10 +181,22 @@ def main() -> None:
             except APIStatusError as error:
                 status = error.status_code
                 if status == 429:
-                    log.warning("OpenRouter вернул 429; задание будет повторено после истечения аренды очереди")
-                    time.sleep(60 + random.randint(0, 15))
+                    wait_seconds = retry_delay_seconds(
+                        error.response.headers,
+                        fallback=60,
+                        maximum=RATE_LIMIT_MAX_WAIT,
+                    )
+                    log.warning(
+                        "OpenRouter ограничил запросы (HTTP 429). "
+                        "Пауза %s сек.; задание останется в очереди и будет повторено.",
+                        wait_seconds,
+                    )
+                    time.sleep(wait_seconds)
                 elif status in (401, 403):
                     log.error("OpenRouter отклонил API-ключ (HTTP %s); проверьте секрет в env-файле", status)
+                    time.sleep(300)
+                elif status == 402:
+                    log.error("OpenRouter сообщил об исчерпании баланса/кредита (HTTP 402); проверьте аккаунт и лимиты")
                     time.sleep(300)
                 else:
                     log.exception("Ошибка OpenRouter HTTP %s", status)

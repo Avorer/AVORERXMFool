@@ -213,7 +213,7 @@ def generate(job: dict[str, Any], state: dict[str, Any]) -> tuple[str, Any]:
         # модели из models в указанном порядке.
         extra_body={
             "reasoning": {"enabled": True},
-            "models": list(FALLBACK_MODELS),
+            "models": [MODEL, *FALLBACK_MODELS],
         },
     )
     served_model = getattr(response, "model", None)

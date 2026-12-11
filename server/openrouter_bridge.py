@@ -107,15 +107,17 @@ def select_context(job: dict[str, Any], state: dict[str, Any]) -> list[dict[str,
     if last_user is None:
         raise RuntimeError("В задании нет сообщения пользователя")
 
-    context = []
-    if last_user > 0 and clean[last_user - 1]["role"] == "assistant":
+    # Передаём модели последние 10 сообщений диалога, включая текущий запрос.
+    start = max(0, last_user - 9)
+    context = clean[start:last_user + 1]
+
+    # Reasoning относится к последнему ответу ассистента перед текущим запросом.
+    if last_user > start and clean[last_user - 1]["role"] == "assistant":
         previous = clean[last_user - 1]
         saved = state.get(str(job.get("chatId")), {})
         if (saved.get("content") == previous["content"]
                 and isinstance(saved.get("reasoning_details"), (list, dict))):
             previous["reasoning_details"] = saved["reasoning_details"]
-        context.append(previous)
-    context.append(clean[last_user])
     return context
 
 
@@ -243,7 +245,7 @@ def main() -> None:
     log.info("AVORERXM OpenRouter Bridge запущен")
     log.info("Сервер: %s", SERVER)
     log.info("Модель: %s", MODEL)
-    log.info("Reasoning включён; контекст: предыдущий ответ + последнее сообщение пользователя")
+    log.info("Reasoning включён; контекст: последние 10 сообщений диалога")
 
     while True:
         try:

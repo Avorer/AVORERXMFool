@@ -22,15 +22,13 @@ MODEL = os.environ.get("OPENROUTER_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:fr
 DEFAULT_FALLBACK_MODELS = (
     "meta/muse-ember-1.1:free",
     "nvidia/nemotron-3.5-lightning:free",
-    "recursive/flint-v1.1:free",
-    "google/gemma-4-26b-a4b-it:free",
 )
 _fallback_setting = os.environ.get("OPENROUTER_FALLBACK_MODELS")
 FALLBACK_MODELS = tuple(dict.fromkeys(
     model.strip()
     for model in (_fallback_setting.split(",") if _fallback_setting else DEFAULT_FALLBACK_MODELS)
     if model.strip() and model.strip() != MODEL
-))
+))[:2]
 BASE_URL = "https://openrouter.ai/api/v1"
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "3"))
 RATE_LIMIT_MAX_WAIT = int(os.environ.get("OPENROUTER_429_MAX_WAIT_SECONDS", "3600"))

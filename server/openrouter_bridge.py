@@ -25,7 +25,11 @@ STATE_FILE = Path(os.environ.get("REASONING_STATE_FILE", "/var/lib/avorerxm-ai/r
 SYSTEM_PROMPT = (
     "Ты ИИ-ассистент мессенджера AVORERXM. Отвечай на русском языке, "
     "если пользователь не попросил другой язык. Отвечай естественно, "
-    "понятно и по существу. Выполняй запрос полностью."
+    "понятно и по существу. Выполняй запрос полностью. "
+    "Формат сообщений: используй только обычный текст. Не используй Markdown, "
+    "таблицы, заголовки с решётками, звёздочки или подчёркивания для выделения, "
+    "обратные кавычки и горизонтальные линии. Для перечислений используй дефис "
+    "и короткие пункты. Разбивай длинный ответ на короткие абзацы."
 )
 
 logging.basicConfig(
@@ -114,6 +118,76 @@ def select_context(job: dict[str, Any], state: dict[str, Any]) -> list[dict[str,
     return context
 
 
+def _split_table_row(line: str) -> list[str]:
+    value = line.strip()
+    if value.startswith('|'):
+        value = value[1:]
+    if value.endswith('|'):
+        value = value[:-1]
+    return [cell.strip() for cell in value.split('|')]
+
+
+def _is_table_separator(line: str) -> bool:
+    cells = _split_table_row(line)
+    return len(cells) >= 2 and all(
+        cell and all(char in '-:' for char in cell) and '-' in cell
+        for cell in cells
+    )
+
+
+def format_plain_text(value: str) -> str:
+    """Convert common Markdown formatting into chat-friendly plain text."""
+    lines = value.replace('\r\n', '\n').replace('\r', '\n').split('\n')
+    output: list[str] = []
+    index = 0
+
+    while index < len(lines):
+        line = lines[index]
+
+        # Convert Markdown tables into one readable line per data row.
+        if '|' in line and index + 1 < len(lines) and _is_table_separator(lines[index + 1]):
+            headers = _split_table_row(line)
+            index += 2
+            while index < len(lines) and '|' in lines[index] and lines[index].strip():
+                cells = _split_table_row(lines[index])
+                parts = []
+                for column, cell in enumerate(cells):
+                    if not cell:
+                        continue
+                    label = headers[column] if column < len(headers) and headers[column] else f'Поле {column + 1}'
+                    parts.append(f'{label}: {cell}')
+                if parts:
+                    output.append('- ' + '; '.join(parts))
+                index += 1
+            continue
+
+        stripped = line.strip()
+        if not stripped or all(char in '-*_=' for char in stripped):
+            output.append('')
+            index += 1
+            continue
+
+        # Remove heading, quote, and list markers that depend on Markdown rendering.
+        line = re.sub(r'^\s{0,3}#{1,6}\s*', '', line)
+        line = re.sub(r'^\s{0,3}>\s?', '', line)
+        line = re.sub(r'^\s*\*\s+', '- ', line)
+
+        # Keep link text and destination, but remove Markdown syntax.
+        line = re.sub(r'!\[([^\]]*)\]\((https?://[^)\s]+)\)', r'\1 (\2)', line)
+        line = re.sub(r'\[([^\]]+)\]\((https?://[^)\s]+)\)', r'\1 (\2)', line)
+        line = re.sub(r'`{1,3}', '', line)
+        line = line.replace('**', '').replace('__', '').replace('~~', '')
+        line = re.sub(r'(?<!\*)\*([^*\n]+)\*(?!\*)', r'\1', line)
+        line = re.sub(r'(?<!_)_([^_\n]+)_(?!_)', r'\1', line)
+        output.append(line.rstrip())
+        index += 1
+
+    # Collapse excessive blank lines and trim the final message.
+    result = '\n'.join(output)
+    result = re.sub(r'\n{3,}', '\n\n', result)
+    return result.strip()
+
+
 def generate(job: dict[str, Any], state: dict[str, Any]) -> tuple[str, Any]:
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     messages.extend(select_context(job, state))
@@ -128,7 +202,7 @@ def generate(job: dict[str, Any], state: dict[str, Any]) -> tuple[str, Any]:
         raise RuntimeError("OpenRouter вернул пустой текст ответа")
     dumped = message.model_dump(exclude_none=True)
     reasoning_details = dumped.get("reasoning_details")
-    return content.strip(), reasoning_details
+    return format_plain_text(content.strip()), reasoning_details
 
 
 def process_job(job: dict[str, Any], state: dict[str, Any]) -> None:

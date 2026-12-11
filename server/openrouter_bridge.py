@@ -19,6 +19,18 @@ SERVER = os.environ.get("AVORERXM_AI_SERVER", "https://xm-api.avorerxml.ru").rst
 BRIDGE_TOKEN = os.environ["AVORERXM_AI_TOKEN"].strip()
 OPENROUTER_API_KEY = os.environ["OPENROUTER_API_KEY"].strip()
 MODEL = os.environ.get("OPENROUTER_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free")
+DEFAULT_FALLBACK_MODELS = (
+    "meta/muse-ember-1.1:free",
+    "nvidia/nemotron-3.5-lightning:free",
+    "recursive/flint-v1.1:free",
+    "google/gemma-4-26b-a4b-it:free",
+)
+_fallback_setting = os.environ.get("OPENROUTER_FALLBACK_MODELS")
+FALLBACK_MODELS = tuple(dict.fromkeys(
+    model.strip()
+    for model in (_fallback_setting.split(",") if _fallback_setting else DEFAULT_FALLBACK_MODELS)
+    if model.strip() and model.strip() != MODEL
+))
 BASE_URL = "https://openrouter.ai/api/v1"
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "3"))
 RATE_LIMIT_MAX_WAIT = int(os.environ.get("OPENROUTER_429_MAX_WAIT_SECONDS", "3600"))
@@ -197,8 +209,16 @@ def generate(job: dict[str, Any], state: dict[str, Any]) -> tuple[str, Any]:
     response = client.chat.completions.create(
         model=MODEL,
         messages=messages,
-        extra_body={"reasoning": {"enabled": True}},
+        # OpenRouter сначала использует MODEL, а при ошибке пробует
+        # модели из models в указанном порядке.
+        extra_body={
+            "reasoning": {"enabled": True},
+            "models": list(FALLBACK_MODELS),
+        },
     )
+    served_model = getattr(response, "model", None)
+    if served_model and served_model != MODEL:
+        log.warning("Основная модель %s недоступна; ответ получен от резервной модели %s", MODEL, served_model)
     message = response.choices[0].message
     content = message.content
     if not isinstance(content, str) or not content.strip():
@@ -244,7 +264,11 @@ def main() -> None:
     consecutive_rate_limits = 0
     log.info("AVORERXM OpenRouter Bridge запущен")
     log.info("Сервер: %s", SERVER)
-    log.info("Модель: %s", MODEL)
+    log.info("Основная модель: %s", MODEL)
+    if FALLBACK_MODELS:
+        log.info("Резервные модели: %s", ", ".join(FALLBACK_MODELS))
+    else:
+        log.warning("Резервные модели не настроены")
     log.info("Reasoning включён; контекст: последние 10 сообщений диалога")
 
     while True:

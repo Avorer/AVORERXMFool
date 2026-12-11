@@ -164,6 +164,7 @@ def main() -> None:
         raise SystemExit("OPENROUTER_429_MAX_WAIT_SECONDS должен быть не меньше 1")
 
     state = load_state()
+    consecutive_rate_limits = 0
     log.info("AVORERXM OpenRouter Bridge запущен")
     log.info("Сервер: %s", SERVER)
     log.info("Модель: %s", MODEL)
@@ -178,12 +179,18 @@ def main() -> None:
                 continue
             try:
                 process_job(job, state)
+                consecutive_rate_limits = 0
             except APIStatusError as error:
                 status = error.status_code
                 if status == 429:
+                    consecutive_rate_limits += 1
+                    fallback_wait = min(
+                        60 * (2 ** min(consecutive_rate_limits - 1, 10)),
+                        RATE_LIMIT_MAX_WAIT,
+                    )
                     wait_seconds = retry_delay_seconds(
                         error.response.headers,
-                        fallback=60,
+                        fallback=fallback_wait,
                         maximum=RATE_LIMIT_MAX_WAIT,
                     )
                     log.warning(

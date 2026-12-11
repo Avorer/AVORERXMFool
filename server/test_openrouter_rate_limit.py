@@ -17,11 +17,14 @@ class RetryDelayTests(unittest.TestCase):
             45,
         )
 
-    def test_rate_limit_reset_epoch(self):
+    def test_x_rate_limit_reset_epoch(self):
         self.assertEqual(
             retry_delay_seconds({"X-RateLimit-Reset": "1800000030"}, now=1_800_000_000),
             30,
         )
+
+    def test_standard_rate_limit_reset_is_relative_seconds(self):
+        self.assertEqual(retry_delay_seconds({"RateLimit-Reset": "37"}), 37)
 
     def test_uses_fallback_when_headers_are_missing_or_invalid(self):
         self.assertEqual(retry_delay_seconds({}, fallback=73), 73)

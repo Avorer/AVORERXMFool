@@ -526,7 +526,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     if (chat.type === "group") return groupSummary(chat, me);
     const peer = sql("SELECT u.login, u.account_type AS accountType FROM members m JOIN users u ON u.id = m.user_id WHERE m.chat_id = ? AND m.user_id != ?").get(chat.id, me.id);
     const isAiChat = peer?.accountType === "ai";
-    return { id: chat.id, type: "dm", name: isAiChat ? "ИИ Асистент" : peer ? peer.login : "удалён", ...(isAiChat ? { login: peer.login, isAiChat: true } : {}) };
+    return { id: chat.id, type: "dm", name: isAiChat ? "ИИ Асистент" : peer ? peer.login : "удалён", ...(isAiChat ? { login: peer.login, isAiChat: true, aiOnline: !!(aiBridgeHandler && aiBridgeHandler.isOnline()) } : {}) };
   }
 
   const MESSAGE = `SELECT m.id, m.chat_id AS chatId, m.sender_id AS senderId,
@@ -1300,6 +1300,10 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       if (bot && bot.id !== me.id) {
         sql("INSERT INTO ai_jobs (chat_id, user_id, message_id, created_at) VALUES (?, ?, ?, ?)")
           .run(chat.id, me.id, messages[messages.length - 1].id, Date.now());
+        if (aiBridgeHandler && aiBridgeHandler.isOnline()) {
+          const botLogin = sql("SELECT login FROM users WHERE id = ?").get(bot.id)?.login;
+          if (botLogin) sendToUsers([me.id], { type: "typing", chatId: chat.id, login: botLogin });
+        }
       }
 
       const members = memberIds(chat.id);
@@ -1614,6 +1618,20 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
   let infoBroadcastCursor = infoChatId
     ? sql("SELECT COALESCE(MAX(id), 0) AS id FROM messages WHERE chat_id = ?").get(infoChatId).id
     : 0;
+  // ИИ: «печатает», пока есть задание и мост на связи; смена доступности моста рассылается всем подключённым
+  let aiOnlineSeen = null;
+  const aiPoll = setInterval(() => {
+    if (!aiBridgeHandler) return;
+    const online = aiBridgeHandler.isOnline();
+    if (online !== aiOnlineSeen) {
+      if (aiOnlineSeen !== null) for (const client of wss.clients) push(client, { type: "ai_status", online });
+      aiOnlineSeen = online;
+    }
+    if (!online) return;
+    for (const job of aiBridgeHandler.activeJobs()) {
+      sendToUsers([job.userId], { type: "typing", chatId: job.chatId, login: job.botLogin });
+    }
+  }, 3000);
   const channelPoll = setInterval(() => {
     if (!infoChatId) return;
     const rows = sql(MESSAGE + " WHERE m.chat_id = ? AND m.id > ? ORDER BY m.id LIMIT 100")
@@ -1913,6 +1931,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
   function close() {
     clearInterval(heartbeat);
     clearInterval(channelPoll);
+    clearInterval(aiPoll);
     for (const ws of wss.clients) ws.terminate();
     return new Promise(done => server.close(done));
   }

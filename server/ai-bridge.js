@@ -9,6 +9,10 @@ function createAiBridgeHandler({ db, onReply }) {
     res.end(value === null ? "" : JSON.stringify(value));
   };
 
+  // Мост считается «в сети», пока опрашивает /ai/next: во время пауз из-за лимитов и ошибок OpenRouter (60 с и больше) опросов нет
+  const ONLINE_MS = 45 * 1000;
+  let lastPollAt = 0;
+
   function authenticate(req) {
     const header = String(req.headers.authorization || "");
     const match = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(header);
@@ -43,6 +47,7 @@ function createAiBridgeHandler({ db, onReply }) {
 
     if (url.pathname === "/ai/next" && req.method === "GET") {
       const now = Date.now();
+      lastPollAt = now;
       let job;
       db.exec("BEGIN IMMEDIATE");
       try {
@@ -128,6 +133,13 @@ function createAiBridgeHandler({ db, onReply }) {
     return true;
   }
 
+  handle.isOnline = () => Date.now() - lastPollAt < ONLINE_MS;
+  // задания, по которым ИИ сейчас «печатает»: ждут очереди или обрабатываются (с живой арендой)
+  handle.activeJobs = () => sql(`SELECT j.chat_id AS chatId, j.user_id AS userId, bot.login AS botLogin
+    FROM ai_jobs j
+    JOIN members bm ON bm.chat_id = j.chat_id
+    JOIN users bot ON bot.id = bm.user_id AND bot.account_type = 'ai'
+    WHERE j.status = 'pending' OR (j.status = 'processing' AND j.lease_until >= ?)`).all(Date.now());
   return handle;
 }
 

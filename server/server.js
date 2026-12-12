@@ -734,6 +734,20 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       return { viewing: chat.id };
     },
 
+    // «печатает…»: не сохраняется, просто рассылается остальным участникам; чаще раза в 1,5 с от одного соединения не принимается
+    typing(ws, me, data) {
+      const chat = myChat(me, data.chatId);
+      if (!chat) throw new Fail("Чат не найден.");
+      if (chat.systemKind === "info" || chat.systemKind === "favorites") return { sent: false };
+      requireCanSend(chat, me);
+      const now = Date.now();
+      if (ws.typingAt && now - ws.typingAt < 1500) return { sent: false };
+      ws.typingAt = now;
+      const others = memberIds(chat.id).filter(id => id !== me.id);
+      if (others.length) sendToUsers(others, { type: "typing", chatId: chat.id, login: me.login }, ws);
+      return { sent: true };
+    },
+
     pushSubscribe(ws, me, data) {
       try {
         return pushService.subscribe(me.id, data);

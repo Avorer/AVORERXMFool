@@ -1810,8 +1810,15 @@ test("локальный ИИ — отдельный аккаунт, очере�
 
   const opened = await alice.req("openDm", { login: "axmlai" });
   assert.ok(opened.ok, opened.error);
+  assert.strictEqual(opened.chat.aiOnline, false, "пока мост не опрашивал сервер, ИИ не в сети");
+  const base0 = "http://127.0.0.1:" + new URL(url).port;
+  await fetch(base0 + "/ai/next", { headers: { Authorization: "Bearer " + token } });
+  const reopened = await alice.req("openDm", { login: "axmlai" });
+  assert.strictEqual(reopened.chat.aiOnline, true, "после опроса моста ИИ в сети");
   const sent = await alice.req("send", { chatId: opened.chat.id, text: "Привет, локальный ИИ!" });
   assert.ok(sent.ok, sent.error);
+  await pause();
+  assert.ok(alice.events.some(e => e.type === "typing" && e.chatId === opened.chat.id && e.login === "axmlai"), "ИИ «печатает», пока мост на связи");
   assert.strictEqual(db.prepare("SELECT COUNT(*) AS n FROM ai_jobs WHERE chat_id = ?").get(opened.chat.id).n, 1);
 
   const base = "http://127.0.0.1:" + new URL(url).port;

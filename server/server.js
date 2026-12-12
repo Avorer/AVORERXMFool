@@ -291,6 +291,12 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
   /* ---------- HTTP: аватарки, проверка живости и локальный просмотр сайта ---------- */
   const mediaHandler = createMediaHandler({
     db, mediaDir, allowedOrigins,
+    isInviteValid(token, chatId) {
+      if (typeof token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(token)) return false;
+      const invite = sql("SELECT * FROM group_invites WHERE token_hash = ? AND chat_id = ?").get(sha(token), chatId);
+      if (!invite) return false;
+      try { checkInviteActive(invite); return true; } catch (error) { return false; }
+    },
     onGroupAvatarChanged(chatId) {
       const row = sql("SELECT id, name FROM chats WHERE id = ?").get(chatId);
       if (!row) return;
@@ -951,8 +957,10 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       checkInviteActive(invite);
       const alreadyMember = memberIds(invite.chat_id).includes(me.id);
       const count = sql("SELECT COUNT(*) AS n FROM members WHERE chat_id = ?").get(invite.chat_id).n;
+      const avatar = sql("SELECT media_id FROM group_avatars WHERE chat_id = ?").get(invite.chat_id);
       return {
-        chat: { id: invite.chat_id, type: "group", name: invite.group_name },
+        chat: { id: invite.chat_id, type: "group", name: invite.group_name,
+          avatarUrl: avatar ? "/media/group-avatar/" + invite.chat_id + "?v=" + avatar.media_id + "&invite=" + data.token : null },
         membersCount: count,
         alreadyMember,
         expiresAt: invite.expires_at,

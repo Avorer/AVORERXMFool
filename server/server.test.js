@@ -1942,3 +1942,41 @@ test("по действующей ссылке-приглашению авата
   assert.ok((await alice.req("revokeInvite", { chatId: chat.id, inviteId: listed.invites[0].id })).ok);
   assert.strictEqual((await call(preview.chat.avatarUrl, bob.token)).status, 404, "отозванная ссылка аватар не открывает");
 });
+
+test("ответ на сообщение: цитата в истории и событиях, проверки, удалённый оригинал", async t => {
+  const { url } = await setup(t);
+  const a = await signIn(url, "alice");
+  const b = await signIn(url, "bob");
+  const c = await signIn(url, "carol");
+  const { chat } = await a.req("openDm", { login: "bob" });
+  await b.req("openDm", { login: "alice" });
+
+  const original = await a.req("send", { chatId: chat.id, text: "Первое сообщение" });
+  assert.ok(original.ok, original.error);
+  assert.strictEqual(original.message.replyTo, undefined);
+
+  const reply = await b.req("send", { chatId: chat.id, text: "Ответ", replyTo: original.message.id });
+  assert.ok(reply.ok, reply.error);
+  assert.deepStrictEqual(reply.message.replyTo, { id: original.message.id, from: "alice", text: "Первое сообщение" });
+  await pause();
+  const delivered = a.events.find(e => e.type === "message" && e.message.id === reply.message.id);
+  assert.ok(delivered && delivered.message.replyTo && delivered.message.replyTo.from === "alice", "собеседник получает ответ с цитатой");
+
+  const history = await a.req("history", { chatId: chat.id });
+  assert.strictEqual(history.messages.find(m => m.id === reply.message.id).replyTo.id, original.message.id);
+
+  assert.strictEqual((await b.req("send", { chatId: chat.id, text: "x", replyTo: 999999 })).ok, false, "несуществующее сообщение");
+  assert.strictEqual((await b.req("send", { chatId: chat.id, text: "x", replyTo: "1" })).ok, false, "id должен быть числом");
+
+  const group = await a.req("createGroup", { name: "Ответы" });
+  await a.req("invite", { chatId: group.chat.id, login: "bob" });
+  assert.strictEqual((await a.req("send", { chatId: group.chat.id, text: "x", replyTo: original.message.id })).ok, false, "ответить на сообщение из другого чата нельзя");
+
+  const long = await a.req("send", { chatId: chat.id, text: "Длинный ответ", replyTo: reply.message.id });
+  assert.strictEqual(long.message.replyTo.from, "bob");
+
+  assert.ok((await a.req("deleteMessage", { chatId: chat.id, messageId: original.message.id })).ok);
+  const after = await b.req("history", { chatId: chat.id });
+  assert.deepStrictEqual(after.messages.find(m => m.id === reply.message.id).replyTo, { id: original.message.id, deleted: true });
+  assert.ok(c);
+});

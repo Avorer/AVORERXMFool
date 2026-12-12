@@ -1980,3 +1980,38 @@ test("ответ на сообщение: цитата в истории и со
   assert.deepStrictEqual(after.messages.find(m => m.id === reply.message.id).replyTo, { id: original.message.id, deleted: true });
   assert.ok(c);
 });
+
+test("typing: рассылается остальным участникам, не сохраняется и ограничена по частоте", async t => {
+  const { url } = await setup(t);
+  const a = await signIn(url, "alice");
+  const b = await signIn(url, "bob");
+  const c = await signIn(url, "carol");
+  const { chat } = await a.req("openDm", { login: "bob" });
+  await b.req("openDm", { login: "alice" });
+
+  const first = await a.req("typing", { chatId: chat.id });
+  assert.ok(first.ok, first.error);
+  assert.strictEqual(first.sent, true);
+  await pause();
+  assert.ok(b.events.some(e => e.type === "typing" && e.chatId === chat.id && e.login === "alice"), "собеседник получает typing");
+  assert.ok(!a.events.some(e => e.type === "typing"), "автору typing не приходит");
+  assert.ok(!c.events.some(e => e.type === "typing"), "посторонним typing не приходит");
+
+  const again = await a.req("typing", { chatId: chat.id });
+  assert.strictEqual(again.sent, false, "слишком частые отметки отбрасываются");
+
+  const foreign = await c.req("typing", { chatId: chat.id });
+  assert.strictEqual(foreign.ok, false, "не участник чата");
+
+  const group = await a.req("createGroup", { name: "Печатают" });
+  await a.req("invite", { chatId: group.chat.id, login: "bob" });
+  await a.req("invite", { chatId: group.chat.id, login: "carol" });
+  await pause();
+  const real = Date.now;
+  Date.now = () => real() + 5000;
+  t.after(() => { Date.now = real; });
+  assert.ok((await a.req("typing", { chatId: group.chat.id })).ok);
+  await pause();
+  assert.ok(b.events.some(e => e.type === "typing" && e.chatId === group.chat.id), "участники группы получают typing");
+  assert.ok(c.events.some(e => e.type === "typing" && e.chatId === group.chat.id));
+});

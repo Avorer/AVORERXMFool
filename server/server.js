@@ -557,15 +557,19 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
   function withReadReceipts(message) {
     if (!message) return message;
 
-    const readers = sql(`SELECT u.login
+    const readRows = sql(`SELECT u.login,
+        (SELECT MIN(e.at) FROM read_events e WHERE e.chat_id = m.chat_id AND e.user_id = m.user_id AND e.up_to_id >= ?) AS readAt
       FROM members m
       JOIN users u ON u.id = m.user_id
       JOIN chat_reads cr ON cr.chat_id = m.chat_id AND cr.user_id = m.user_id
       WHERE m.chat_id = ? AND (? IS NULL OR m.user_id != ?)
         AND cr.last_read_message_id >= ?
       ORDER BY u.login`).all(
-        message.chatId, message.senderId, message.senderId, message.id
-      ).map(row => row.login);
+        message.id, message.chatId, message.senderId, message.senderId, message.id
+      );
+    const readers = readRows.map(row => row.login);
+    const readTimes = {};
+    for (const row of readRows) if (row.readAt) readTimes[row.login] = row.readAt; // у старых прочтений времени нет
 
     const total = sql(`SELECT COUNT(*) AS count FROM members
       WHERE chat_id = ? AND (? IS NULL OR user_id != ?)`)
@@ -583,7 +587,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         }
       } : {}),
       attachments: sql("SELECT f.id AS id, f.media_type AS mediaType, f.mime_type AS mimeType, f.size_bytes AS sizeBytes, f.width AS width, f.height AS height, f.duration_ms AS durationMs FROM message_attachments a JOIN media_files f ON f.id=a.media_id WHERE a.message_id=? ORDER BY a.position").all(message.id).map(file => ({ ...file, url: "/media/file/" + file.id })),
-      readBy: { count: readers.length, total, readers }
+      readBy: { count: readers.length, total, readers, readTimes }
     };
   }
 
@@ -643,12 +647,15 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       .run(chatId, userId, next);
 
     if (next > current) {
+      const at = Date.now();
+      sql("INSERT INTO read_events (chat_id, user_id, up_to_id, at) VALUES (?, ?, ?, ?)").run(chatId, userId, next, at);
       const user = sql("SELECT login FROM users WHERE id = ?").get(userId);
       sendToUsers(memberIds(chatId), {
         type: "read",
         chatId,
         login: user.login,
-        lastReadMessageId: next
+        lastReadMessageId: next,
+        at
       }, except);
     }
 

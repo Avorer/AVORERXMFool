@@ -693,7 +693,7 @@ test("квитанции прочтения: личные сообщения, г
   const dm = await a.req("openDm", { login: "bob" });
   const dmSent = await a.req("send", { chatId: dm.chat.id, text: "личное сообщение" });
 
-  assert.deepStrictEqual(dmSent.message.readBy, { count: 0, total: 1, readers: [] });
+  assert.deepStrictEqual(dmSent.message.readBy, { count: 0, total: 1, readers: [], readTimes: {} });
 
   assert.strictEqual(
     (await b.req("read", { chatId: dm.chat.id })).ok,
@@ -713,9 +713,10 @@ test("квитанции прочтения: личные сообщения, г
     e.login === "bob" && e.lastReadMessageId === dmSent.message.id));
 
   const dmHistory = await a.req("history", { chatId: dm.chat.id });
-  assert.deepStrictEqual(dmHistory.messages[0].readBy, {
-    count: 1, total: 1, readers: ["bob"]
-  });
+  assert.deepStrictEqual(dmHistory.messages[0].readBy.readers, ["bob"]);
+  const firstReadAt = dmHistory.messages[0].readBy.readTimes.bob;
+  assert.ok(Math.abs(firstReadAt - Date.now()) < 60000, "время просмотра сохраняется");
+  assert.ok(a.events.some(e => e.type === "read" && e.login === "bob" && e.at === firstReadAt), "событие read несёт время");
 
   const eventCount = a.events.filter(e => e.type === "read" && e.chatId === dm.chat.id).length;
   await b.req("read", { chatId: dm.chat.id, messageId: dmSent.message.id });
@@ -736,9 +737,10 @@ test("квитанции прочтения: личные сообщения, г
     "отметка прочтения не должна перемещаться назад");
 
   const dmHistoryAfterBackward = await a.req("history", { chatId: dm.chat.id });
-  assert.deepStrictEqual(dmHistoryAfterBackward.messages[1].readBy, {
-    count: 1, total: 1, readers: ["bob"]
-  });
+  assert.deepStrictEqual(dmHistoryAfterBackward.messages[1].readBy.readers, ["bob"]);
+  assert.strictEqual(dmHistoryAfterBackward.messages[0].readBy.readTimes.bob, firstReadAt,
+    "время просмотра первого сообщения не сдвигается вторым чтением");
+  assert.ok(dmHistoryAfterBackward.messages[1].readBy.readTimes.bob >= firstReadAt);
 
   const group = await a.req("createGroup", { name: "Квитанции прочтения" });
   await a.req("invite", { chatId: group.chat.id, login: "bob" });
@@ -747,7 +749,7 @@ test("квитанции прочтения: личные сообщения, г
   const groupSent = await a.req("send", {
     chatId: group.chat.id, text: "сообщение для группы"
   });
-  assert.deepStrictEqual(groupSent.message.readBy, { count: 0, total: 2, readers: [] });
+  assert.deepStrictEqual(groupSent.message.readBy, { count: 0, total: 2, readers: [], readTimes: {} });
 
   assert.strictEqual(
     (await b.req("read", { chatId: dm.chat.id, messageId: groupSent.message.id })).ok,
@@ -764,9 +766,8 @@ test("квитанции прочтения: личные сообщения, г
   assert.ok(a.events.some(e => e.type === "read" && e.chatId === group.chat.id && e.login === "carol"));
 
   const groupHistory = await a.req("history", { chatId: group.chat.id });
-  assert.deepStrictEqual(groupHistory.messages[0].readBy, {
-    count: 2, total: 2, readers: ["bob", "carol"]
-  });
+  assert.deepStrictEqual(groupHistory.messages[0].readBy.readers, ["bob", "carol"]);
+  assert.deepStrictEqual(Object.keys(groupHistory.messages[0].readBy.readTimes).sort(), ["bob", "carol"]);
 });
 
 test("собственное сообщение в личном чате удаляется у всех без tombstone", async t => {

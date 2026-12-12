@@ -181,6 +181,15 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
       PRIMARY KEY (chat_id, user_id)
     );
 
+    -- когда пользователь дочитал чат до сообщения up_to_id: по этим событиям считается время просмотра каждого сообщения
+    CREATE TABLE IF NOT EXISTS read_events (
+      chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      up_to_id INTEGER NOT NULL,
+      at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS read_events_lookup ON read_events (chat_id, user_id, up_to_id);
+
     CREATE TABLE IF NOT EXISTS group_invites (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,

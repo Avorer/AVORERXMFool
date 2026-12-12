@@ -532,7 +532,8 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
   const MESSAGE = `SELECT m.id, m.chat_id AS chatId, m.sender_id AS senderId,
                    m.text, m.created_at AS time, u.login AS "from",
                    m.forwarded_from_login AS forwardedFromLogin,
-                   m.forwarded_from_chat_name AS forwardedFromChatName
+                   m.forwarded_from_chat_name AS forwardedFromChatName,
+                   m.reply_to_id AS replyToId
                    FROM messages m LEFT JOIN users u ON u.id = m.sender_id`;
 
   function cleanupUnusedMessageMedia(rows) {
@@ -560,6 +561,18 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     return sql("SELECT DISTINCT f.id, f.storage_key FROM message_attachments a JOIN messages m ON m.id = a.message_id JOIN media_files f ON f.id = a.media_id WHERE m.chat_id = ?").all(chatId);
   }
 
+  // Краткая цитата исходного сообщения для ответа: автор, начало текста и тип вложения; удалённое исходное сообщение помечается deleted
+  function replyPreview(chatId, id) {
+    const row = sql(MESSAGE + " WHERE m.id = ? AND m.chat_id = ?").get(id, chatId);
+    if (!row) return { id, deleted: true };
+    const media = sql("SELECT f.media_type AS mediaType FROM message_attachments a JOIN media_files f ON f.id = a.media_id WHERE a.message_id = ? ORDER BY a.position LIMIT 1").get(id);
+    const chars = Array.from(row.text || "");
+    return {
+      id, from: row.from || "", text: chars.slice(0, 140).join("") + (chars.length > 140 ? "…" : ""),
+      ...(media ? { mediaType: media.mediaType } : {})
+    };
+  }
+
   function withReadReceipts(message) {
     if (!message) return message;
 
@@ -581,9 +594,10 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       WHERE chat_id = ? AND (? IS NULL OR user_id != ?)`)
       .get(message.chatId, message.senderId, message.senderId).count;
 
-    const { forwardedFromLogin, forwardedFromChatName, ...publicMessage } = message;
+    const { forwardedFromLogin, forwardedFromChatName, replyToId, ...publicMessage } = message;
     return {
       ...publicMessage,
+      ...(replyToId ? { replyTo: replyPreview(message.chatId, replyToId) } : {}),
       ...(message.senderId && sql("SELECT 1 FROM chats WHERE id = ? AND type = 'group'").get(message.chatId)
         ? { senderRole: groupRole(message.chatId, message.senderId) } : {}),
       ...(forwardedFromLogin ? {
@@ -1199,6 +1213,11 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       const attachmentIds = data.attachmentIds === undefined ? [] : data.attachmentIds;
       if (!Array.isArray(attachmentIds) || attachmentIds.length > 10 || attachmentIds.some(id => !Number.isSafeInteger(id) || id < 1) || new Set(attachmentIds).size !== attachmentIds.length) throw new Fail("Некорректный список вложений.");
       if (!text && !attachmentIds.length) throw new Fail("Пустое сообщение.");
+      const replyTo = data.replyTo === undefined || data.replyTo === null ? null : data.replyTo;
+      if (replyTo !== null) {
+        if (!Number.isSafeInteger(replyTo) || replyTo < 1) throw new Fail("Некорректное сообщение для ответа.");
+        if (!sql("SELECT 1 FROM messages WHERE id = ? AND chat_id = ?").get(replyTo, chat.id)) throw new Fail("Сообщение, на которое вы отвечаете, не найдено.", "reply_not_found");
+      }
 
       const characters = Array.from(text);
       if (characters.length > TEXT_TOTAL_MAX) {
@@ -1247,8 +1266,8 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
           if (used.length) throw new Fail("Вложение уже отправлено.");
         }
         for (const part of parts) {
-          const result = sql("INSERT INTO messages (chat_id, sender_id, text, created_at) VALUES (?, ?, ?, ?)")
-            .run(chat.id, me.id, part, Date.now());
+          const result = sql("INSERT INTO messages (chat_id, sender_id, text, created_at, reply_to_id) VALUES (?, ?, ?, ?, ?)")
+            .run(chat.id, me.id, part, Date.now(), messages.length ? null : replyTo);   // ответом помечается только первая часть длинного текста
           const messageId = Number(result.lastInsertRowid);
           if (!messages.length) for (let i = 0; i < attachmentIds.length; i++) {
             sql("INSERT INTO message_attachments (message_id, media_id, position, created_at) VALUES (?, ?, ?, ?)").run(messageId, attachmentIds[i], i, Date.now());

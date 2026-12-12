@@ -322,6 +322,10 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
   if (!messageColumns.some(column => column.name === "forwarded_from_login")) {
     db.exec("ALTER TABLE messages ADD COLUMN forwarded_from_login TEXT");
   }
+  // ответ на сообщение: id исходного сообщения без внешнего ключа, чтобы после его удаления ответ показывал «Сообщение удалено»
+  if (!messageColumns.some(column => column.name === "reply_to_id")) {
+    db.exec("ALTER TABLE messages ADD COLUMN reply_to_id INTEGER");
+  }
   if (!messageColumns.some(column => column.name === "forwarded_from_chat_name")) {
     db.exec("ALTER TABLE messages ADD COLUMN forwarded_from_chat_name TEXT");
   }

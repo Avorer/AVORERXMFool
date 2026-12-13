@@ -190,6 +190,15 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
     );
     CREATE INDEX IF NOT EXISTS read_events_lookup ON read_events (chat_id, user_id, up_to_id);
 
+    -- реакции на сообщения: у человека одна реакция на сообщение (повторный выбор того же смайла снимает её)
+    CREATE TABLE IF NOT EXISTS message_reactions (
+      message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      emoji TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (message_id, user_id)
+    );
+
     CREATE TABLE IF NOT EXISTS group_invites (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,

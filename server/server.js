@@ -573,6 +573,23 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     };
   }
 
+  // Набор реакций; тот же список, что в js/app.js на клиенте (только смайлы Unicode 8 и старше — работают на iOS 9)
+  const REACTION_EMOJI = new Set(["❤️", "👍", "👎", "🔥", "😁", "😢", "🎉", "😱", "😍", "🤔", "👏", "🙏", "👌", "😘", "😎", "😡",
+    "🤗", "💯", "💔", "🤝", "👀", "😭", "😇", "😴", "🙈", "🙉", "🙊", "🤓", "🍓", "🍌", "🏆", "⚡", "🐳", "🦄", "💩", "👻",
+    "🎃", "🎄", "☃", "💋", "😈", "🌚", "🌭", "🍾", "🕊", "😂", "🙄", "😐"]);
+  // реакции сообщения: по смайлам, самые популярные первыми; users — кто и когда поставил
+  function reactionsOf(messageId) {
+    const rows = sql(`SELECT r.emoji, u.login, r.created_at AS at
+      FROM message_reactions r JOIN users u ON u.id = r.user_id
+      WHERE r.message_id = ? ORDER BY r.created_at, r.rowid`).all(messageId);
+    const byEmoji = new Map();
+    for (const row of rows) {
+      if (!byEmoji.has(row.emoji)) byEmoji.set(row.emoji, { emoji: row.emoji, users: [] });
+      byEmoji.get(row.emoji).users.push({ login: row.login, at: row.at });
+    }
+    return [...byEmoji.values()].sort((a, b) => b.users.length - a.users.length || a.users[0].at - b.users[0].at);
+  }
+
   function withReadReceipts(message) {
     if (!message) return message;
 
@@ -598,6 +615,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     return {
       ...publicMessage,
       ...(replyToId ? { replyTo: replyPreview(message.chatId, replyToId) } : {}),
+      ...(() => { const reactions = reactionsOf(message.id); return reactions.length ? { reactions } : {}; })(),
       ...(message.senderId && sql("SELECT 1 FROM chats WHERE id = ? AND type = 'group'").get(message.chatId)
         ? { senderRole: groupRole(message.chatId, message.senderId) } : {}),
       ...(forwardedFromLogin ? {
@@ -732,6 +750,27 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       if (!chat) throw new Fail("Чат не найден.");
       ws.viewingChat = chat.id; ws.viewingAt = Date.now();
       return { viewing: chat.id };
+    },
+
+    // реакция на сообщение: emoji — поставить или заменить свою, тот же смайл ещё раз или null — снять
+    react(ws, me, data) {
+      const chat = myChat(me, data.chatId);
+      const messageId = data.messageId;
+      if (!Number.isSafeInteger(messageId) || messageId < 1) throw new Fail("Некорректный ID сообщения.");
+      if (!sql("SELECT 1 FROM messages WHERE id = ? AND chat_id = ?").get(messageId, chat.id)) throw new Fail("Сообщение не найдено.", "message_not_found");
+      const emoji = data.emoji === undefined || data.emoji === null ? null : data.emoji;
+      if (emoji !== null && !REACTION_EMOJI.has(emoji)) throw new Fail("Такой реакции нет.", "bad_reaction");
+      const current = sql("SELECT emoji FROM message_reactions WHERE message_id = ? AND user_id = ?").get(messageId, me.id);
+      if (emoji === null || (current && current.emoji === emoji)) {
+        sql("DELETE FROM message_reactions WHERE message_id = ? AND user_id = ?").run(messageId, me.id);
+      } else {
+        sql(`INSERT INTO message_reactions (message_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?)
+          ON CONFLICT(message_id, user_id) DO UPDATE SET emoji = excluded.emoji, created_at = excluded.created_at`)
+          .run(messageId, me.id, emoji, Date.now());
+      }
+      const reactions = reactionsOf(messageId);
+      sendToUsers(memberIds(chat.id), { type: "reactions", chatId: chat.id, messageId, reactions });
+      return { reactions };
     },
 
     // «печатает…»: не сохраняется, просто рассылается остальным участникам; чаще раза в 1,5 с от одного соединения не принимается

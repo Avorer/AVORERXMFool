@@ -2022,3 +2022,53 @@ test("typing: рассылается остальным участникам, н
   assert.ok(b.events.some(e => e.type === "typing" && e.chatId === group.chat.id), "участники группы получают typing");
   assert.ok(c.events.some(e => e.type === "typing" && e.chatId === group.chat.id));
 });
+
+test("реакции: одна на человека, замена, снятие, список в сообщениях и события", async t => {
+  const { url } = await setup(t);
+  const a = await signIn(url, "alice");
+  const b = await signIn(url, "bob");
+  const c = await signIn(url, "carol");
+  const group = await a.req("createGroup", { name: "Реакции" });
+  await a.req("invite", { chatId: group.chat.id, login: "bob" });
+  await a.req("invite", { chatId: group.chat.id, login: "carol" });
+  await pause();
+  const sent = await a.req("send", { chatId: group.chat.id, text: "Привет всем" });
+  const id = sent.message.id;
+  assert.strictEqual(sent.message.reactions, undefined);
+
+  const first = await b.req("react", { chatId: group.chat.id, messageId: id, emoji: "👍" });
+  assert.ok(first.ok, first.error);
+  assert.deepStrictEqual(first.reactions.map(r => [r.emoji, r.users.map(u => u.login)]), [["👍", ["bob"]]]);
+  await pause();
+  assert.ok(a.events.some(e => e.type === "reactions" && e.messageId === id && e.reactions[0].emoji === "👍"), "автор получает событие");
+  assert.ok(c.events.some(e => e.type === "reactions" && e.messageId === id), "остальные участники получают событие");
+
+  await c.req("react", { chatId: group.chat.id, messageId: id, emoji: "👍" });
+  const heart = await a.req("react", { chatId: group.chat.id, messageId: id, emoji: "❤️" });
+  assert.deepStrictEqual(heart.reactions.map(r => [r.emoji, r.users.length]), [["👍", 2], ["❤️", 1]], "популярные первыми");
+
+  const replaced = await b.req("react", { chatId: group.chat.id, messageId: id, emoji: "🔥" });
+  assert.deepStrictEqual(replaced.reactions.map(r => r.emoji).sort(), ["🔥", "👍", "❤️"].sort(), "новая реакция заменяет прежнюю");
+  assert.strictEqual(replaced.reactions.find(r => r.emoji === "👍").users.length, 1);
+
+  const toggled = await b.req("react", { chatId: group.chat.id, messageId: id, emoji: "🔥" });
+  assert.ok(!toggled.reactions.some(r => r.emoji === "🔥"), "тот же смайл снимает реакцию");
+  const cleared = await c.req("react", { chatId: group.chat.id, messageId: id, emoji: null });
+  assert.ok(!cleared.reactions.some(r => r.users.some(u => u.login === "carol")));
+
+  assert.strictEqual((await b.req("react", { chatId: group.chat.id, messageId: id, emoji: "abc" })).ok, false, "чужой смайл");
+  assert.strictEqual((await b.req("react", { chatId: group.chat.id, messageId: 999999, emoji: "👍" })).ok, false, "нет сообщения");
+  const dm = await a.req("openDm", { login: "bob" });
+  const dmMessage = await a.req("send", { chatId: dm.chat.id, text: "личное" });
+  assert.strictEqual((await c.req("react", { chatId: dm.chat.id, messageId: dmMessage.message.id, emoji: "👍" })).ok, false, "не участник чата");
+  assert.strictEqual((await b.req("react", { chatId: group.chat.id, messageId: dmMessage.message.id, emoji: "👍" })).ok, false, "сообщение из другого чата");
+  assert.ok((await b.req("react", { chatId: dm.chat.id, messageId: dmMessage.message.id, emoji: "😍" })).ok, "реакции работают и в личных чатах");
+
+  const history = await c.req("history", { chatId: group.chat.id });
+  const loaded = history.messages.find(m => m.id === id);
+  assert.deepStrictEqual(loaded.reactions.map(r => r.emoji), ["❤️"], "реакции приходят в истории");
+  assert.strictEqual(loaded.reactions[0].users[0].login, "alice");
+  assert.ok(Number.isFinite(loaded.reactions[0].users[0].at));
+
+  assert.ok((await a.req("deleteMessage", { chatId: group.chat.id, messageId: id })).ok);
+});

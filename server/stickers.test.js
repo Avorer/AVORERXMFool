@@ -18,10 +18,10 @@ const STATIC = { file_id: "static", file_unique_id: "unique_static", set_name: "
 const ANIMATED = { file_id: "moving", file_unique_id: "unique_moving", width: 512, height: 512, is_animated: true };
 
 function fakeTelegram() {
-  const updates = [], messages = [];
+  const updates = [], messages = [], edits = [];
   let updateId = 0;
   return {
-    messages,
+    messages, edits,
     add: update => updates.push({ ...update, update_id: ++updateId }),
     async fetchImpl(url, options) {
       const method = url.split("/").pop();
@@ -36,6 +36,7 @@ function fakeTelegram() {
       if (method === "getMe") return response({ username: "test_stickers_bot" });
       if (method === "answerCallbackQuery") return response(true);
       if (method === "sendMessage") { messages.push(body); return response({ message_id: messages.length }); }
+      if (method === "editMessageText") { edits.push(body); return response(true); }
       if (method === "getStickerSet") return response({ name: "TestPack", title: "Тестовый набор", stickers: [STATIC, ANIMATED] });
       if (method === "getFile") return response({ file_path: body.file_id === "static" ? "stickers/static.png" : "stickers/moving.tgs" });
       throw new Error("Неожиданный метод " + method);
@@ -88,13 +89,15 @@ test("бот привязывает только исходный Telegram и и
   await new Promise(done => app.server.listen(0, "127.0.0.1", done));
   const address = "127.0.0.1:" + app.server.address().port;
   const [alice, bob, carol] = await Promise.all(["alice", "bob", "carol"].map(login => client("ws://" + address + "/ws", login)));
-  const callback = data => tg.add({ callback_query: { id: data, data, from: telegramUser(TELEGRAM), message: privateMessage(TELEGRAM) } });
+  const callback = (data, messageId = 1) => tg.add({ callback_query: { id: data, data, from: telegramUser(TELEGRAM), message: privateMessage(TELEGRAM, { message_id: messageId }) } });
   const status = await eventually(async () => { const result = await alice.req("telegramStickerStatus"); return result.botUrl && result; });
   assert.equal(status.botUrl, "https://t.me/test_stickers_bot");
   assert.equal(status.linked, false);
 
   tg.add({ message: privateMessage(TELEGRAM, { text: "/start" }) });
-  await eventually(() => tg.messages.find(m => m.reply_markup?.inline_keyboard[0][0].callback_data === "axml_login"));
+  const welcome = await eventually(() => tg.messages.find(m => m.text.startsWith("Привет! Я бот импорта стикеров")));
+  assert.match(welcome.text, /личную библиотеку AVORERXML/);
+  assert.equal(welcome.reply_markup.inline_keyboard[0][0].callback_data, "axml_login");
   callback("axml_login");
   const offer = await eventually(() => tg.messages.find(m => m.reply_markup?.inline_keyboard[0][0].url));
   const link = new URL(offer.reply_markup.inline_keyboard[0][0].url);
@@ -109,11 +112,21 @@ test("бот привязывает только исходный Telegram и и
   assert.equal((await alice.req("telegramStickerStatus")).linked, false);
   tg.add({ message: privateMessage(TELEGRAM, { text: "/start " + start }) });
   await eventually(async () => (await alice.req("telegramStickerStatus")).linked);
+  const authEdit = await eventually(() => tg.edits.find(m => m.text.includes("Авторизация выполнена")));
+  assert.equal(authEdit.chat_id, String(TELEGRAM));
+  assert.equal(authEdit.reply_markup, undefined);
+  tg.add({ message: privateMessage(TELEGRAM, { text: "/start" }) });
+  const linkedWelcome = await eventually(() => tg.messages.find(m => m.text.startsWith("Привет! Я бот импорта стикеров") && m.text.includes("Авторизация выполнена")));
+  assert.equal(linkedWelcome.reply_markup, undefined);
 
   async function importMode(mode, index) {
     tg.add({ message: privateMessage(TELEGRAM, { sticker: STATIC }) });
     const choices = await eventually(() => tg.messages.filter(m => m.text === "Что импортировать?")[index]);
-    callback(choices.reply_markup.inline_keyboard[0].find(b => b.callback_data.startsWith("axml:" + mode + ":")).callback_data);
+    callback(choices.reply_markup.inline_keyboard[0].find(b => b.callback_data.startsWith("axml:" + mode + ":")).callback_data,
+      tg.messages.indexOf(choices) + 1);
+    const queuedEdit = await eventually(() => tg.edits.find(m => m.text === "⏳ Импорт поставлен в очередь."));
+    assert.equal(queuedEdit.reply_markup, undefined);
+    tg.edits.splice(tg.edits.indexOf(queuedEdit), 1);
     await eventually(() => db.prepare("SELECT COUNT(*) AS n FROM sticker_import_jobs WHERE status='succeeded'").get().n === index + 1);
   }
   await importMode("one", 0);
@@ -148,7 +161,7 @@ test("бот привязывает только исходный Telegram и и
   assert.equal((await alice.req("telegramStickerRevoke")).linked, false);
   assert.equal((await alice.req("stickerLibrary")).items.length, 2);
   tg.add({ message: privateMessage(TELEGRAM, { sticker: STATIC }) });
-  await eventually(() => tg.messages.find(m => m.text.startsWith("Привяжите аккаунт")));
+  await eventually(() => tg.messages.find(m => m.text.startsWith("Для импорта сначала привяжите аккаунт")));
 });
 
 test("просроченный токен, неверный формат и отзыв во время загрузки", async t => {

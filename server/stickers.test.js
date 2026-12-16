@@ -112,7 +112,7 @@ test("бот привязывает только исходный Telegram и и
   assert.equal((await alice.req("telegramStickerStatus")).linked, false);
   tg.add({ message: privateMessage(TELEGRAM, { text: "/start " + start }) });
   await eventually(async () => (await alice.req("telegramStickerStatus")).linked);
-  const authEdit = await eventually(() => tg.edits.find(m => m.text.includes("Авторизация выполнена")));
+  const authEdit = await eventually(() => tg.edits.find(m => m.text?.includes("Авторизация выполнена")));
   assert.equal(authEdit.chat_id, String(TELEGRAM));
   assert.equal(authEdit.reply_markup, undefined);
   tg.add({ message: privateMessage(TELEGRAM, { text: "/start" }) });

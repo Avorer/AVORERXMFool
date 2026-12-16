@@ -122,9 +122,10 @@ test("бот привязывает только исходный Telegram и и
   assert.equal(linkedWelcome.reply_markup, undefined);
 
   async function importMode(mode, index) {
+    const messageStart = tg.messages.length;
     tg.add({ message: privateMessage(TELEGRAM, { sticker: STATIC }) });
-    const choices = await eventually(() => tg.messages.filter(m =>
-      m.reply_markup?.inline_keyboard?.[0]?.some(b => b.callback_data?.startsWith("axml:" + mode + ":"))).at(-1));
+    const choices = await eventually(() => tg.messages.slice(messageStart).find(m =>
+      m.reply_markup?.inline_keyboard?.[0]?.some(b => b.callback_data?.startsWith("axml:" + mode + ":"))));
     if (mode === "set") {
       assert.match(choices.text, /Этот стикер уже есть в библиотеке/);
       assert.equal(choices.reply_markup.inline_keyboard[0].length, 1);

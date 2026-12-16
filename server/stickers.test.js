@@ -259,3 +259,73 @@ test("личная библиотека ограничена 30 наборами
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM user_sticker_sets WHERE user_id=?").get(user).n, 30);
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sticker_sets WHERE source_key='telegram:pack1'").get().n, 0);
 });
+
+async function importPack(store, telegramId, name) {
+  const telegram = {
+    async getStickerSet(setName) { return { name: setName, title: "Набор " + setName, sticker_type: "regular", stickers: [{ ...STATIC, file_unique_id: "u_" + setName, file_id: "static" }] }; },
+    async download() { return PNG; }
+  };
+  const offer = store.offer(telegramId, { ...STATIC, set_name: name, file_unique_id: "u_" + name });
+  store.enqueue(telegramId, offer.id, "set");
+  await store.importJob(store.claim(), telegram);
+}
+
+test("порядок наборов меняется, набор удаляется только у владельца", async t => {
+  const db = openDb(":memory:");
+  const mediaDir = await fs.mkdtemp(path.join(os.tmpdir(), "axml-stickers-order-"));
+  t.after(async () => { db.close(); await fs.rm(mediaDir, { recursive: true, force: true }); });
+  const users = ["alice", "bob"].map(login => Number(db.prepare("INSERT INTO users (login,password,created_at) VALUES (?,'test',0)").run(login).lastInsertRowid));
+  const store = createStickerStore({ db, mediaDir, allowedOrigins: [] });
+  const ids = [String(TELEGRAM), String(TELEGRAM + 1)];
+  users.forEach((user, i) => store.completeLink(ids[i], store.authorizeLink(user, store.beginLink(ids[i]))));
+  for (const name of ["PackA", "PackB", "PackC"]) {
+    await importPack(store, ids[0], name);
+    db.prepare("UPDATE sticker_import_jobs SET updated_at=0 WHERE status='succeeded'").run();
+  }
+  await importPack(store, ids[1], "PackA");                        // PackA общий для двух пользователей
+  const titles = user => store.listSets(user, 0).items.map(set => set.title);
+  assert.deepEqual(titles(users[0]), ["Набор PackA", "Набор PackB", "Набор PackC"]);
+  const before = store.manageSets(users[0]).items;
+  assert.equal(before[0].count, 1);
+  assert.equal(before[0].examples.length, 1);
+  assert.deepEqual(store.moveSet(users[0], before[2].id, "up").items.map(set => set.title), ["Набор PackA", "Набор PackC", "Набор PackB"]);
+  assert.deepEqual(titles(users[0]), ["Набор PackA", "Набор PackC", "Набор PackB"]);
+  assert.deepEqual(store.moveSet(users[0], before[0].id, "up").items.map(set => set.title), ["Набор PackA", "Набор PackC", "Набор PackB"]);
+  assert.deepEqual(titles(users[1]), ["Набор PackA"]);              // чужой порядок не затронут
+  assert.throws(() => store.moveSet(users[0], before[0].id, "left"), /направление/);
+  assert.throws(() => store.moveSet(users[1], before[1].id, "up"), /не найден/);
+  // новый набор встаёт в конец
+  await importPack(store, ids[0], "PackD");
+  assert.equal(titles(users[0]).at(-1), "Набор PackD");
+  // удаление у одного пользователя не трогает общий набор и его файлы
+  const shared = before[0].id, stickerId = before[0].examples[0].id;
+  assert.deepEqual(store.removeSet(users[0], shared).items.map(set => set.title), ["Набор PackC", "Набор PackB", "Набор PackD"]);
+  assert.deepEqual(titles(users[1]), ["Набор PackA"]);
+  assert.equal(store.canSend(users[0], stickerId), false);
+  assert.equal(store.canSend(users[1], stickerId), true);
+  assert.throws(() => store.removeSet(users[0], shared), /не найден/);
+  // последний владелец: набор, стикеры и файл исчезают
+  const key = db.prepare("SELECT storage_key FROM stickers WHERE id=?").get(stickerId).storage_key;
+  store.removeSet(users[1], shared);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sticker_sets WHERE id=?").get(shared).n, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM stickers WHERE id=?").get(stickerId).n, 0);
+  // в тесте у всех наборов один и тот же PNG: файл остаётся, пока на него ссылается другой стикер
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM stickers WHERE storage_key=?").get(key).n > 0, true);
+  assert.ok((await fs.stat(path.join(mediaDir, "stickers", key))).isFile());
+});
+
+test("действия управления стикерами проверяют данные", async t => {
+  const db = openDb(":memory:"), tg = fakeTelegram();
+  const mediaDir = await fs.mkdtemp(path.join(os.tmpdir(), "axml-stickers-manage-"));
+  db.prepare("INSERT INTO users (login,password,created_at) VALUES (?,?,?)").run("alice", await hashPassword("password-alice"), Date.now());
+  const app = createServer({ db, mediaDir, allowedOrigins: [ORIGIN],
+    telegramOptions: { token: "123456789:fake_fake_fake_fake_fake_fake_fake", fetchImpl: tg.fetchImpl } });
+  t.after(async () => { await app.close(); db.close(); await fs.rm(mediaDir, { recursive: true, force: true }); });
+  await new Promise(done => app.server.listen(0, "127.0.0.1", done));
+  const alice = await client("ws://127.0.0.1:" + app.server.address().port + "/ws", "alice");
+  assert.deepEqual((await alice.req("stickerSets")).items, []);
+  assert.equal((await alice.req("stickerSetMove", { setId: "1", direction: "up" })).ok, false);
+  assert.equal((await alice.req("stickerSetMove", { setId: 1, direction: "up" })).ok, false);
+  assert.equal((await alice.req("stickerSetRemove", { setId: 0 })).ok, false);
+  assert.equal((await alice.req("stickerSetRemove", { setId: 5 })).ok, false);
+});

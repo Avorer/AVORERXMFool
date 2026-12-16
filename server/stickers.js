@@ -71,6 +71,11 @@ function installStickerSchema(db) {
     db.exec("ALTER TABLE user_sticker_sets ADD COLUMN added_at INTEGER NOT NULL DEFAULT 0");
     db.exec("UPDATE user_sticker_sets SET added_at=set_id WHERE added_at=0");
   }
+  // порядок наборов в панели стикеров задаёт сам пользователь; прежний порядок — по номеру набора
+  if (!db.prepare("PRAGMA table_info(user_sticker_sets)").all().some(column => column.name === "position")) {
+    db.exec("ALTER TABLE user_sticker_sets ADD COLUMN position INTEGER NOT NULL DEFAULT 0");
+    db.exec("UPDATE user_sticker_sets SET position=set_id");
+  }
 }
 
 function stickerSource(value) {
@@ -308,8 +313,9 @@ function createStickerStore({ db, mediaDir, allowedOrigins, resolveSession }) {
             sql("DELETE FROM stickers WHERE id=?").run(item.id);
           }
         }
-        sql("INSERT OR IGNORE INTO user_sticker_sets (user_id,set_id,added_at) VALUES (?,?,?)")
-          .run(job.user_id, set.id, Date.now());
+        sql(`INSERT OR IGNORE INTO user_sticker_sets (user_id,set_id,added_at,position) VALUES (?,?,?,
+          (SELECT COALESCE(MAX(position),0)+1 FROM user_sticker_sets WHERE user_id=?))`)
+          .run(job.user_id, set.id, Date.now(), job.user_id);
         let removedTitle = "";
         const count = sql(`SELECT COUNT(*) AS n FROM user_sticker_sets u
           JOIN sticker_sets s ON s.id=u.set_id
@@ -366,10 +372,52 @@ function createStickerStore({ db, mediaDir, allowedOrigins, resolveSession }) {
   function page(rows) {
     return { items: rows.slice(0, PAGE), next: rows.length > PAGE ? rows[PAGE - 1].cursor : null };
   }
+  // курсор — порядковый номер набора в порядке пользователя
   function listSets(userId, after) {
-    return page(sql(`SELECT s.id,s.id AS cursor,s.title FROM user_sticker_sets u
-      JOIN sticker_sets s ON s.id=u.set_id WHERE u.user_id=? AND s.id>? ORDER BY s.id LIMIT ?`)
-      .all(userId, after, PAGE + 1));
+    return page(sql(`SELECT id,cursor,title FROM (
+        SELECT s.id AS id,s.title AS title,ROW_NUMBER() OVER (ORDER BY u.position,s.id) AS cursor
+        FROM user_sticker_sets u JOIN sticker_sets s ON s.id=u.set_id WHERE u.user_id=?)
+      WHERE cursor>? ORDER BY cursor LIMIT ?`).all(userId, after, PAGE + 1));
+  }
+  // окно «Управление стикерами»: все наборы по порядку, число стикеров и несколько примеров
+  function manageSets(userId) {
+    const sets = sql(`SELECT s.id,s.title,(SELECT COUNT(*) FROM sticker_set_items i WHERE i.set_id=s.id) AS count
+      FROM user_sticker_sets u JOIN sticker_sets s ON s.id=u.set_id WHERE u.user_id=?
+      ORDER BY u.position,s.id`).all(userId);
+    return { items: sets.map(set => ({
+      id: set.id, title: set.title, count: set.count,
+      examples: sql(`SELECT s.id,s.emoji,s.format,s.width,s.height FROM sticker_set_items i
+        JOIN stickers s ON s.id=i.sticker_id WHERE i.set_id=? ORDER BY i.id LIMIT 3`).all(set.id).map(row => ({ ...row }))
+    })) };
+  }
+  function moveSet(userId, setId, direction) {
+    if (direction !== "up" && direction !== "down") throw new StickerError("Некорректное направление.");
+    transaction(() => {
+      const ids = sql("SELECT set_id FROM user_sticker_sets WHERE user_id=? ORDER BY position,set_id").all(userId).map(row => row.set_id);
+      const index = ids.indexOf(setId);
+      if (index < 0) throw new StickerError("Набор не найден.");
+      const other = index + (direction === "up" ? -1 : 1);
+      if (other >= 0 && other < ids.length) [ids[index], ids[other]] = [ids[other], ids[index]];
+      ids.forEach((id, order) => sql("UPDATE user_sticker_sets SET position=? WHERE user_id=? AND set_id=?").run(order + 1, userId, id));
+    });
+    return manageSets(userId);
+  }
+  // убирает набор только из библиотеки пользователя; общий набор и файлы удаляются, когда он никому не нужен
+  function removeSet(userId, setId) {
+    const keys = new Set();
+    transaction(() => {
+      if (!sql("DELETE FROM user_sticker_sets WHERE user_id=? AND set_id=?").run(userId, setId).changes) throw new StickerError("Набор не найден.");
+      sql("DELETE FROM sticker_sets WHERE id=? AND NOT EXISTS (SELECT 1 FROM user_sticker_sets WHERE set_id=?)").run(setId, setId);
+      const orphaned = sql(`SELECT id,storage_key FROM stickers s
+        WHERE NOT EXISTS (SELECT 1 FROM sticker_set_items i WHERE i.sticker_id=s.id)
+          AND NOT EXISTS (SELECT 1 FROM message_stickers m WHERE m.sticker_id=s.id)`).all();
+      for (const item of orphaned) { keys.add(item.storage_key); sql("DELETE FROM stickers WHERE id=?").run(item.id); }
+    });
+    for (const key of keys) {
+      if (sql("SELECT 1 FROM stickers WHERE storage_key=?").get(key)) continue;
+      try { unlinkSync(path.join(root, key)); } catch {}
+    }
+    return manageSets(userId);
   }
   function listItems(userId, setId, after) {
     return page(sql(`SELECT s.id,i.id AS cursor,s.emoji,s.format,s.width,s.height FROM user_sticker_sets u
@@ -420,7 +468,7 @@ function createStickerStore({ db, mediaDir, allowedOrigins, resolveSession }) {
     beginLink, authorizeLink, completeLink, revoke, offer, enqueue, claim, importJob, fail, prune, recover,
     linked: userId => !!sql("SELECT 1 FROM telegram_bot_links WHERE user_id=?").get(userId),
     isTelegramLinked: telegramId => !!sql("SELECT 1 FROM telegram_bot_links WHERE telegram_id=?").get(String(telegramId)),
-    listSets, listItems, forMessage, attach, forward, handleMedia,
+    listSets, listItems, manageSets, moveSet, removeSet, forMessage, attach, forward, handleMedia,
     canSend: (userId, id) => !!sql(libraryAccess).get(id, userId)
   };
 }

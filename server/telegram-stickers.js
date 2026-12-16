@@ -81,15 +81,12 @@ function createTelegramStickers(store, { token = process.env.XM_TELEGRAM_BOT_TOK
   }
   function showWelcome(telegramId) {
     const linked = store.isTelegramLinked(telegramId);
-    const text = "Привет! Я бот импорта стикеров AVORERXML.\n\n" +
-      "Что я умею:\n" +
-      "• импортировать отдельные статические, анимированные и видео-стикеры;\n" +
-      "• импортировать целый набор, если Telegram передал данные набора;\n" +
-      "• сохранять стикеры в вашу личную библиотеку AVORERXML;\n" +
-      "• помогать переносить их в личные и групповые чаты AXML.\n\n" +
-      "Как пользоваться: привяжите аккаунт AXML, затем отправьте мне стикер и выберите вариант импорта. " +
-      "Для целого набора у стикера должна быть информация о наборе.\n\n" +
-      (linked ? "✅ Авторизация выполнена. Можете отправить стикер для импорта." : "Сначала привяжите аккаунт AVORERXML кнопкой ниже.");
+    const text = "Привет! Я бот импорта стикеров AVORERXML.\\n\\n" +
+      "Что я умею:\\n" +
+      "• Импортировать стикерпаки из Telegram в вашу личную библиотеку AXML.\\n" +
+      "• Импортировать отдельные стикеры.\\n\\n" +
+      "Как пользоваться: привяжите аккаунт AXML, затем отправьте мне стикер и выберите вариант импорта. Для целого набора у стикера должна быть информация о наборе." +
+      (linked ? "\\n\\n✅ Авторизация выполнена. Можете отправить стикер для импорта." : "");
     return say(telegramId, text, linked ? undefined : [button("Войти в AXML", { callback_data: "axml_login" })])
       .then(sent => { rememberStatus(telegramId, sent); return sent; });
   }
@@ -175,6 +172,10 @@ function createTelegramStickers(store, { token = process.env.XM_TELEGRAM_BOT_TOK
       }
       if (!offer) {
         await say(telegramId, "Для импорта сначала привяжите аккаунт AVORERXML. Нажмите /start, чтобы увидеть приветствие и кнопку авторизации.");
+        return;
+      }
+      if (offer.alreadyAdded) {
+        await say(telegramId, "Набор «" + offer.setTitle + "» уже добавлен в вашу библиотеку AXML.");
         return;
       }
       const buttons = [button("Один стикер", { callback_data: "axml:one:" + offer.id })];

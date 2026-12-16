@@ -181,6 +181,12 @@ function createStickerStore({ db, mediaDir, allowedOrigins, resolveSession }) {
     const link = sql("SELECT user_id,grant_id FROM telegram_bot_links WHERE telegram_id=?").get(telegramId);
     if (!link) return null;
     const source = stickerSource(sticker);
+    if (source.setName) {
+      const existingSet = sql(`SELECT s.title FROM user_sticker_sets u
+        JOIN sticker_sets s ON s.id=u.set_id
+        WHERE u.user_id=? AND s.source_key=?`).get(link.user_id, "telegram:" + source.setName.toLowerCase());
+      if (existingSet) return { alreadyAdded: true, setTitle: existingSet.title };
+    }
     const now = Date.now(), id = randomBytes(12).toString("base64url");
     sql("DELETE FROM sticker_import_jobs WHERE user_id=? AND status='offered'").run(link.user_id);
     sql(`INSERT INTO sticker_import_jobs (id,user_id,telegram_id,grant_id,status,payload,created_at,updated_at)

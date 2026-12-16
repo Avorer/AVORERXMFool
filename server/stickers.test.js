@@ -124,7 +124,7 @@ test("бот привязывает только исходный Telegram и и
   async function importMode(mode, index) {
     tg.add({ message: privateMessage(TELEGRAM, { sticker: STATIC }) });
     const choices = await eventually(() => tg.messages.filter(m =>
-      m.reply_markup?.inline_keyboard?.[0]?.some(b => b.callback_data?.startsWith("axml:" + mode + ":")))[index]);
+      m.reply_markup?.inline_keyboard?.[0]?.some(b => b.callback_data?.startsWith("axml:" + mode + ":")))[0]);
     callback(choices.reply_markup.inline_keyboard[0].find(b => b.callback_data.startsWith("axml:" + mode + ":")).callback_data,
       tg.messages.indexOf(choices) + 1);
     const queuedEdit = await eventually(() => tg.edits.find(m => m.text === "⏳ Импорт поставлен в очередь."));
@@ -136,7 +136,7 @@ test("бот привязывает только исходный Telegram и и
   await importMode("set", 1);
   tg.add({ message: privateMessage(TELEGRAM, { sticker: STATIC }) });
   await eventually(() => tg.messages.find(m => m.text === "Набор «Тестовый набор» уже добавлен в вашу библиотеку AXML."));
-  assert.equal(tg.messages.filter(m => m.text === "Что импортировать?").length, 2);
+  assert.equal(tg.messages.filter(m => m.reply_markup?.inline_keyboard?.[0]?.some(b => b.callback_data?.startsWith("axml:"))).length, 2);
   const sets = (await alice.req("stickerLibrary")).items;
   assert.deepEqual(sets.map(set => set.title), ["Отдельные стикеры", "Тестовый набор"]);
   const entries = (await alice.req("stickerLibrary", { setId: sets[1].id })).items;

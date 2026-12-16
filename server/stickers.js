@@ -387,8 +387,17 @@ function createStickerStore({ db, mediaDir, allowedOrigins, resolveSession }) {
     return { items: sets.map(set => ({
       id: set.id, title: set.title, count: set.count,
       examples: sql(`SELECT s.id,s.emoji,s.format,s.width,s.height FROM sticker_set_items i
-        JOIN stickers s ON s.id=i.sticker_id WHERE i.set_id=? ORDER BY i.id LIMIT 3`).all(set.id).map(row => ({ ...row }))
+        JOIN stickers s ON s.id=i.sticker_id WHERE i.set_id=? ORDER BY i.id LIMIT 6`).all(set.id).map(row => ({ ...row }))
     })) };
+  }
+  // «Недавние»: последние стикеры, отправленные пользователем (и всё ещё лежащие в его наборах)
+  const RECENT = 19;
+  function recent(userId) {
+    return { items: sql(`SELECT s.id,s.emoji,s.format,s.width,s.height FROM message_stickers ms
+      JOIN messages m ON m.id=ms.message_id JOIN stickers s ON s.id=ms.sticker_id
+      WHERE m.sender_id=? AND EXISTS (SELECT 1 FROM sticker_set_items i JOIN user_sticker_sets u ON u.set_id=i.set_id
+        WHERE i.sticker_id=s.id AND u.user_id=?)
+      GROUP BY s.id ORDER BY MAX(m.id) DESC LIMIT ?`).all(userId, userId, RECENT).map(row => ({ ...row })) };
   }
   function moveSet(userId, setId, direction) {
     if (direction !== "up" && direction !== "down") throw new StickerError("Некорректное направление.");
@@ -468,7 +477,7 @@ function createStickerStore({ db, mediaDir, allowedOrigins, resolveSession }) {
     beginLink, authorizeLink, completeLink, revoke, offer, enqueue, claim, importJob, fail, prune, recover,
     linked: userId => !!sql("SELECT 1 FROM telegram_bot_links WHERE user_id=?").get(userId),
     isTelegramLinked: telegramId => !!sql("SELECT 1 FROM telegram_bot_links WHERE telegram_id=?").get(String(telegramId)),
-    listSets, listItems, manageSets, moveSet, removeSet, forMessage, attach, forward, handleMedia,
+    listSets, listItems, manageSets, recent, moveSet, removeSet, forMessage, attach, forward, handleMedia,
     canSend: (userId, id) => !!sql(libraryAccess).get(id, userId)
   };
 }

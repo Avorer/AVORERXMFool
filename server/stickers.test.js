@@ -287,7 +287,7 @@ test("порядок наборов меняется, набор удаляет�
   assert.deepEqual(titles(users[0]), ["Набор PackA", "Набор PackB", "Набор PackC"]);
   const before = store.manageSets(users[0]).items;
   assert.equal(before[0].count, 1);
-  assert.equal(before[0].examples.length, 1);
+  assert.equal(before[0].examples.length, 1);   // в наборе один стикер (примеров до 6)
   assert.deepEqual(store.moveSet(users[0], before[2].id, "up").items.map(set => set.title), ["Набор PackA", "Набор PackC", "Набор PackB"]);
   assert.deepEqual(titles(users[0]), ["Набор PackA", "Набор PackC", "Набор PackB"]);
   assert.deepEqual(store.moveSet(users[0], before[0].id, "up").items.map(set => set.title), ["Набор PackA", "Набор PackC", "Набор PackB"]);
@@ -328,4 +328,39 @@ test("действия управления стикерами проверяю�
   assert.equal((await alice.req("stickerSetMove", { setId: 1, direction: "up" })).ok, false);
   assert.equal((await alice.req("stickerSetRemove", { setId: 0 })).ok, false);
   assert.equal((await alice.req("stickerSetRemove", { setId: 5 })).ok, false);
+});
+
+test("недавние стикеры: последние отправленные, без повторов, только из своих наборов", async t => {
+  const db = openDb(":memory:");
+  const mediaDir = await fs.mkdtemp(path.join(os.tmpdir(), "axml-stickers-recent-"));
+  t.after(async () => { db.close(); await fs.rm(mediaDir, { recursive: true, force: true }); });
+  const user = Number(db.prepare("INSERT INTO users (login,password,created_at) VALUES ('alice','test',0)").run().lastInsertRowid);
+  const other = Number(db.prepare("INSERT INTO users (login,password,created_at) VALUES ('bob','test',0)").run().lastInsertRowid);
+  const store = createStickerStore({ db, mediaDir, allowedOrigins: [] });
+  const set = Number(db.prepare("INSERT INTO sticker_sets (source_key,title,sticker_type) VALUES ('s:t','Тест','regular')").run().lastInsertRowid);
+  db.prepare("INSERT INTO user_sticker_sets (user_id,set_id,added_at,position) VALUES (?,?,1,1)").run(user, set);
+  const chat = Number(db.prepare("INSERT INTO chats (type,name) VALUES ('group','g')").run().lastInsertRowid);
+  const ids = [];
+  for (let i = 0; i < 25; i++) {
+    const sticker = Number(db.prepare("INSERT INTO stickers (telegram_file_id,storage_key,format,emoji,width,height) VALUES (?,?,?,?,?,?)")
+      .run("f" + i, "k" + i, "webp", "😀", 512, 512).lastInsertRowid);
+    db.prepare("INSERT INTO sticker_set_items (set_id,sticker_id) VALUES (?,?)").run(set, sticker);
+    ids.push(sticker);
+  }
+  const send = (sender, sticker) => {
+    const id = Number(db.prepare("INSERT INTO messages (chat_id,sender_id,text,created_at) VALUES (?,?,'',0)").run(chat, sender).lastInsertRowid);
+    db.prepare("INSERT INTO message_stickers (message_id,sticker_id) VALUES (?,?)").run(id, sticker);
+  };
+  assert.deepEqual(store.recent(user).items, []);
+  ids.forEach(id => send(user, id));
+  send(other, ids[0]);                                  // чужие отправки не считаются
+  send(user, ids[3]);                                   // повтор поднимает стикер наверх, без дубля
+  const list = store.recent(user).items.map(item => item.id);
+  assert.equal(list.length, 19);
+  assert.equal(list[0], ids[3]);
+  assert.equal(list[1], ids[24]);
+  assert.equal(new Set(list).size, 19);
+  assert.equal(store.recent(other).items.length, 0);
+  db.prepare("DELETE FROM user_sticker_sets WHERE user_id=?").run(user);
+  assert.deepEqual(store.recent(user).items, []);       // набор удалён — стикер недоступен для отправки
 });

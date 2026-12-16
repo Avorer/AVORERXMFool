@@ -1,0 +1,180 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs/promises");
+const os = require("node:os");
+const path = require("node:path");
+const { setTimeout: delay } = require("node:timers/promises");
+const { gzipSync } = require("node:zlib");
+const { WebSocket } = require("ws");
+const { createServer } = require("./server");
+const { openDb, hashPassword } = require("./db");
+const { createStickerStore } = require("./stickers");
+
+const ORIGIN = "https://xm.avorerxml.ru";
+const TELEGRAM = 521_000_123_456;
+const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0Z8AAAAASUVORK5CYII=", "base64");
+const ANIMATION = { v: "5.7.4", fr: 30, ip: 0, op: 30, w: 512, h: 512, layers: [] };
+const STATIC = { file_id: "static", file_unique_id: "unique_static", set_name: "TestPack", width: 1, height: 1, emoji: "😺" };
+const ANIMATED = { file_id: "moving", file_unique_id: "unique_moving", width: 512, height: 512, is_animated: true };
+
+function fakeTelegram() {
+  const updates = [], messages = [];
+  let updateId = 0;
+  return {
+    messages,
+    add: update => updates.push({ ...update, update_id: ++updateId }),
+    async fetchImpl(url, options) {
+      const method = url.split("/").pop();
+      const response = result => Response.json({ ok: true, result });
+      if (method === "static.png") return new Response(PNG);
+      if (method === "moving.tgs") return new Response(gzipSync(JSON.stringify(ANIMATION)));
+      const body = JSON.parse(options.body);
+      if (method === "getUpdates") {
+        await delay(12, undefined, { signal: options.signal });
+        return response(updates.filter(update => update.update_id >= (body.offset || 0)));
+      }
+      if (method === "getMe") return response({ username: "test_stickers_bot" });
+      if (method === "answerCallbackQuery") return response(true);
+      if (method === "sendMessage") { messages.push(body); return response({ message_id: messages.length }); }
+      if (method === "getStickerSet") return response({ name: "TestPack", title: "Тестовый набор", stickers: [STATIC, ANIMATED] });
+      if (method === "getFile") return response({ file_path: body.file_id === "static" ? "stickers/static.png" : "stickers/moving.tgs" });
+      throw new Error("Неожиданный метод " + method);
+    }
+  };
+}
+function telegramUser(id) { return { id, is_bot: false }; }
+function privateMessage(id, props = {}) {
+  return { chat: { id, type: "private" }, from: telegramUser(id), ...props };
+}
+async function eventually(fn) {
+  for (let i = 0; i < 150; i++) {
+    const result = await fn();
+    if (result) return result;
+    await delay(20);
+  }
+  assert.fail("Ожидаемое событие не произошло");
+}
+async function client(url, login) {
+  const ws = new WebSocket(url, { origin: ORIGIN });
+  const pending = new Map(), events = [];
+  let rid = 0;
+  ws.on("message", bytes => {
+    const msg = JSON.parse(bytes);
+    if (msg.type === "reply") { pending.get(msg.rid)(msg); pending.delete(msg.rid); }
+    else events.push(msg);
+  });
+  await new Promise((resolve, reject) => { ws.once("open", resolve); ws.once("error", reject); });
+  function req(type, data) {
+    return new Promise(resolve => {
+      pending.set(++rid, resolve);
+      ws.send(JSON.stringify({ type, ...data, rid }));
+    });
+  }
+  const auth = await req("login", { login, password: "password-" + login });
+  assert.equal(auth.ok, true, auth.error);
+  return { token: auth.token, req, events };
+}
+
+test("бот привязывает только исходный Telegram и импортирует стикеры в личную библиотеку", { timeout: 15_000 }, async t => {
+  const db = openDb(":memory:"), tg = fakeTelegram();
+  const mediaDir = await fs.mkdtemp(path.join(os.tmpdir(), "axml-stickers-"));
+  for (const login of ["alice", "bob", "carol"]) {
+    db.prepare("INSERT INTO users (login,password,created_at) VALUES (?,?,?)")
+      .run(login, await hashPassword("password-" + login), Date.now());
+  }
+  const app = createServer({ db, mediaDir, allowedOrigins: [ORIGIN],
+    telegramOptions: { token: "123456789:fake_fake_fake_fake_fake_fake_fake", fetchImpl: tg.fetchImpl } });
+  t.after(async () => { await app.close(); db.close(); await fs.rm(mediaDir, { recursive: true, force: true }); });
+  await new Promise(done => app.server.listen(0, "127.0.0.1", done));
+  const address = "127.0.0.1:" + app.server.address().port;
+  const [alice, bob, carol] = await Promise.all(["alice", "bob", "carol"].map(login => client("ws://" + address + "/ws", login)));
+  const callback = data => tg.add({ callback_query: { id: data, data, from: telegramUser(TELEGRAM), message: privateMessage(TELEGRAM) } });
+  const status = await eventually(async () => { const result = await alice.req("telegramStickerStatus"); return result.botUrl && result; });
+  assert.equal(status.botUrl, "https://t.me/test_stickers_bot");
+  assert.equal(status.linked, false);
+
+  tg.add({ message: privateMessage(TELEGRAM, { text: "/start" }) });
+  await eventually(() => tg.messages.find(m => m.reply_markup?.inline_keyboard[0][0].callback_data === "axml_login"));
+  callback("axml_login");
+  const offer = await eventually(() => tg.messages.find(m => m.reply_markup?.inline_keyboard[0][0].url));
+  const link = new URL(offer.reply_markup.inline_keyboard[0][0].url);
+  assert.equal(link.origin, ORIGIN);
+  const linkToken = link.hash.split("=")[1];
+  const authorization = await alice.req("telegramStickerAuthorize", { linkToken });
+  assert.equal(authorization.ok, true, authorization.error);
+  assert.equal((await bob.req("telegramStickerAuthorize", { linkToken })).ok, false);
+  const start = new URL(authorization.confirmUrl).searchParams.get("start");
+  tg.add({ message: privateMessage(TELEGRAM + 1, { text: "/start " + start }) });
+  await eventually(() => tg.messages.find(m => m.chat_id === String(TELEGRAM + 1)));
+  assert.equal((await alice.req("telegramStickerStatus")).linked, false);
+  tg.add({ message: privateMessage(TELEGRAM, { text: "/start " + start }) });
+  await eventually(async () => (await alice.req("telegramStickerStatus")).linked);
+
+  async function importMode(mode, index) {
+    tg.add({ message: privateMessage(TELEGRAM, { sticker: STATIC }) });
+    const choices = await eventually(() => tg.messages.filter(m => m.text === "Что импортировать?")[index]);
+    callback(choices.reply_markup.inline_keyboard[0].find(b => b.callback_data.startsWith("axml:" + mode + ":")).callback_data);
+    await eventually(() => db.prepare("SELECT COUNT(*) AS n FROM sticker_import_jobs WHERE status='succeeded'").get().n === index + 1);
+  }
+  await importMode("one", 0);
+  await importMode("set", 1);
+  const sets = (await alice.req("stickerLibrary")).items;
+  assert.deepEqual(sets.map(set => set.title), ["Отдельные стикеры", "Тестовый набор"]);
+  const entries = (await alice.req("stickerLibrary", { setId: sets[1].id })).items;
+  assert.deepEqual(entries.map(s => s.format), ["png", "tgs"]);
+  assert.equal(entries[0].id, (await alice.req("stickerLibrary", { setId: sets[0].id })).items[0].id);
+  assert.deepEqual((await bob.req("stickerLibrary", { setId: sets[1].id })).items, []);
+
+  const chat = (await alice.req("openDm", { login: "bob" })).chat;
+  const headers = user => ({ Authorization: "Bearer " + user.token, Origin: ORIGIN });
+  const file = item => "http://" + address + "/media/sticker/" + item.id;
+  assert.equal((await fetch(file(entries[0]))).status, 401);
+  assert.equal((await fetch(file(entries[0]), { headers: headers(bob) })).status, 404);
+  assert.equal((await bob.req("send", { chatId: chat.id, stickerId: entries[0].id })).code, "sticker_not_found");
+  const sent = await alice.req("send", { chatId: chat.id, stickerId: entries[1].id });
+  assert.equal(sent.message.sticker.id, entries[1].id);
+  await eventually(() => bob.events.find(event => event.type === "message" && event.message.id === sent.message.id));
+  const sticker = await fetch(file(entries[1]), { headers: headers(bob) });
+  assert.equal(sticker.headers.get("content-type"), "application/json");
+  assert.deepEqual(await sticker.json(), ANIMATION);
+  assert.equal((await fetch(file(entries[1]), { headers: headers(carol) })).status, 404);
+  const quoted = await bob.req("send", { chatId: chat.id, text: "Ответ", replyTo: sent.message.id });
+  assert.equal(quoted.message.replyTo.mediaType, "sticker");
+  const other = (await bob.req("openDm", { login: "carol" })).chat;
+  const forwarded = await bob.req("forwardMessages", { sourceChatId: chat.id, targetChatId: other.id, messageIds: [sent.message.id] });
+  assert.ok(forwarded.ok, forwarded.error);
+  assert.equal(forwarded.messages[0].sticker.id, entries[1].id);
+  assert.equal((await fetch(file(entries[1]), { headers: headers(carol) })).status, 200);
+  assert.equal((await alice.req("telegramStickerRevoke")).linked, false);
+  assert.equal((await alice.req("stickerLibrary")).items.length, 2);
+  tg.add({ message: privateMessage(TELEGRAM, { sticker: STATIC }) });
+  await eventually(() => tg.messages.find(m => m.text.startsWith("Привяжите аккаунт")));
+});
+
+test("просроченный токен, неверный формат и отзыв во время загрузки", async t => {
+  const db = openDb(":memory:");
+  const mediaDir = await fs.mkdtemp(path.join(os.tmpdir(), "axml-stickers-"));
+  t.after(async () => { db.close(); await fs.rm(mediaDir, { recursive: true, force: true }); });
+  const user = Number(db.prepare("INSERT INTO users (login,password,created_at) VALUES ('alice','test',0)").run().lastInsertRowid);
+  const store = createStickerStore({ db, mediaDir, allowedOrigins: [] });
+  const expired = store.beginLink(String(TELEGRAM));
+  db.exec("UPDATE telegram_link_tokens SET expires_at=0");
+  assert.throws(() => store.authorizeLink(user, expired), /устарела/);
+  const token = store.authorizeLink(user, store.beginLink(String(TELEGRAM)));
+  store.completeLink(String(TELEGRAM), token);
+  assert.throws(() => store.completeLink(String(TELEGRAM), token), /устарела/);
+  for (const bytes of [Buffer.from("invalid"), gzipSync(JSON.stringify({ ...ANIMATION, assets: [{ p: "https://invalid.example/a.png" }] }))]) {
+    const offer = store.offer(String(TELEGRAM), ANIMATED);
+    store.enqueue(String(TELEGRAM), offer.id, "one");
+    const job = store.claim();
+    await assert.rejects(store.importJob(job, { async download() { return bytes; } }), /формате/);
+    store.fail(job);
+  }
+  const offer = store.offer(String(TELEGRAM), STATIC);
+  store.enqueue(String(TELEGRAM), offer.id, "one");
+  const running = store.claim();
+  await assert.rejects(store.importJob(running, { async download() { store.revoke(user); return PNG; } }), /отозван/);
+  assert.equal(db.prepare("SELECT status FROM sticker_import_jobs WHERE id=?").get(running.id).status, "cancelled");
+  assert.deepEqual(store.listSets(user, 0).items, []);
+  assert.deepEqual(await fs.readdir(path.join(mediaDir, "stickers")), []);
+});

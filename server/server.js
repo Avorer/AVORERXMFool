@@ -13,6 +13,8 @@ const { createPushService } = require("./push");
 const { createMediaHandler } = require("./media");
 const { createMessageMediaHandler, backfillImageSizes } = require("./message-media");
 const { createAiBridgeHandler } = require("./ai-bridge");
+const { createStickerStore, StickerError } = require("./stickers");
+const { createTelegramStickers } = require("./telegram-stickers");
 
 const SESSION_MS = 30 * 24 * 3600 * 1000;
 const SESSION_REFRESH_MS = 24 * 3600 * 1000; // сеанс продлевается при использовании, но не чаще раза в сутки
@@ -38,7 +40,7 @@ function loadConfig() {
   return JSON.parse(fs.readFileSync(fs.existsSync(file) ? file : fallback, "utf8"));
 }
 
-function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmailViaResend, emailCodeSecret = process.env.EMAIL_CODE_SECRET || "", pushOptions = {}, mediaDir = process.env.XM_MEDIA_DIR || "" } = {}) {
+function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmailViaResend, emailCodeSecret = process.env.EMAIL_CODE_SECRET || "", pushOptions = {}, mediaDir = process.env.XM_MEDIA_DIR || "", telegramOptions = {} } = {}) {
   ensureSystemChats(db);
   const sql = text => db.prepare(text);
   const pushService = createPushService(db, pushOptions);
@@ -311,10 +313,13 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         WHERE s.token_hash = ? AND s.expires_at > ?`).get(sha(token), Date.now()) || null;
     }
   });
-  const messageMediaHandler = createMessageMediaHandler({ db, mediaDir, allowedOrigins, resolveSession(token) {
+  function resolveMediaSession(token) {
     if (typeof token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
     return sql("SELECT u.id, u.login FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?").get(sha(token), Date.now()) || null;
-  }});
+  }
+  const messageMediaHandler = createMessageMediaHandler({ db, mediaDir, allowedOrigins, resolveSession: resolveMediaSession });
+  const stickers = createStickerStore({ db, mediaDir, allowedOrigins, resolveSession: resolveMediaSession });
+  const telegram = createTelegramStickers(stickers, mediaDir ? telegramOptions : { token: "" });
   if (mediaDir) setImmediate(() => backfillImageSizes({ db, mediaDir }).catch(() => {}));   // размеры старых фото (JPEG/WebP) — в базу, чтобы клиенту не приходилось качать начало файла
   let aiBridgeHandler = null;
   const server = http.createServer(async (req, res) => {
@@ -323,6 +328,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     try {
       if (await mediaHandler(req, res, parsed)) return;
       if (await messageMediaHandler(req, res, parsed)) return;
+      if (await stickers.handleMedia(req, res, parsed)) return;
       if (aiBridgeHandler && await aiBridgeHandler(req, res, parsed)) return;
     } catch (error) {
       console.error("Ошибка HTTP-медиа:", error);
@@ -340,6 +346,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       res.writeHead(200, { "Content-Type": TYPES[path.extname(file)] || "application/octet-stream", "X-Content-Type-Options": "nosniff" }).end(data);
     });
   });
+  server.once("listening", () => telegram.start());
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 512 * 1024 });
 
@@ -570,7 +577,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     const chars = Array.from(row.text || "");
     return {
       id, from: row.from || "", text: chars.slice(0, 140).join("") + (chars.length > 140 ? "…" : ""),
-      ...(media ? { mediaType: media.mediaType } : {})
+      ...(media ? { mediaType: media.mediaType } : stickers.forMessage(id) ? { mediaType: "sticker" } : {})
     };
   }
 
@@ -613,6 +620,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       .get(message.chatId, message.senderId, message.senderId).count;
 
     const { forwardedFromLogin, forwardedFromChatName, replyToId, ...publicMessage } = message;
+    const sticker = stickers.forMessage(message.id);
     return {
       ...publicMessage,
       ...(replyToId ? { replyTo: replyPreview(message.chatId, replyToId) } : {}),
@@ -626,6 +634,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
         }
       } : {}),
       attachments: sql("SELECT f.id AS id, f.media_type AS mediaType, f.mime_type AS mimeType, f.size_bytes AS sizeBytes, f.width AS width, f.height AS height, f.duration_ms AS durationMs FROM message_attachments a JOIN media_files f ON f.id=a.media_id WHERE a.message_id=? ORDER BY a.position").all(message.id).map(file => ({ ...file, url: "/media/file/" + file.id })),
+      ...(sticker ? { sticker } : {}),
       readBy: { count: readers.length, total, readers, readTimes }
     };
   }
@@ -734,6 +743,23 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
 
   /* ---------- запросы вошедшего пользователя ---------- */
   const ACTIONS = {
+    telegramStickerStatus(ws, me) {
+      return { linked: stickers.linked(me.id), botUrl: telegram.url() };
+    },
+    telegramStickerAuthorize(ws, me, data) {
+      return { confirmUrl: telegram.authorize(me.id, data.linkToken) };
+    },
+    telegramStickerRevoke(ws, me) {
+      stickers.revoke(me.id);
+      return { linked: false, botUrl: telegram.url() };
+    },
+    stickerLibrary(ws, me, data) {
+      const after = data.after ?? 0;
+      const setId = data.setId;
+      if (!Number.isSafeInteger(after) || after < 0 ||
+          (setId !== undefined && (!Number.isSafeInteger(setId) || setId < 1))) throw new Fail("Некорректная страница стикеров.");
+      return setId === undefined ? stickers.listSets(me.id, after) : stickers.listItems(me.id, setId, after);
+    },
     pushConfig() {
       return {
         enabled: pushService.enabled,
@@ -866,7 +892,8 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
             WHERE chat_id = c.id AND user_id = ?), 0)) AS unread,
         COALESCE((SELECT MAX(id) FROM messages WHERE chat_id = c.id), 0) AS lastMessageId,
         COALESCE((SELECT MAX(created_at) FROM messages WHERE chat_id = c.id), 0) AS lastMessageAt,
-        COALESCE((SELECT text FROM messages WHERE chat_id = c.id ORDER BY id DESC LIMIT 1), '') AS lastMessage
+        COALESCE((SELECT CASE WHEN m.text='' AND s.message_id IS NOT NULL THEN 'Стикер' ELSE m.text END
+          FROM messages m LEFT JOIN message_stickers s ON s.message_id=m.id WHERE m.chat_id=c.id ORDER BY m.id DESC LIMIT 1), '') AS lastMessage
         FROM chats c
         JOIN members m ON m.chat_id = c.id
         LEFT JOIN system_chats sc ON sc.chat_id = c.id
@@ -906,7 +933,8 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
             WHERE chat_id = c.id AND user_id = ?), 0)) AS unread,
         COALESCE((SELECT MAX(id) FROM messages WHERE chat_id = c.id), 0) AS lastMessageId,
         COALESCE((SELECT MAX(created_at) FROM messages WHERE chat_id = c.id), 0) AS lastMessageAt,
-        COALESCE((SELECT text FROM messages WHERE chat_id = c.id ORDER BY id DESC LIMIT 1), '') AS lastMessage
+        COALESCE((SELECT CASE WHEN m.text='' AND s.message_id IS NOT NULL THEN 'Стикер' ELSE m.text END
+          FROM messages m LEFT JOIN message_stickers s ON s.message_id=m.id WHERE m.chat_id=c.id ORDER BY m.id DESC LIMIT 1), '') AS lastMessage
         FROM chats c JOIN members m ON m.chat_id = c.id
         WHERE m.user_id = ? AND c.type = 'group'
           AND NOT EXISTS (SELECT 1 FROM system_chats sc WHERE sc.chat_id = c.id)
@@ -1266,7 +1294,10 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       const text = typeof data.text === "string" ? data.text.trim() : "";
       const attachmentIds = data.attachmentIds === undefined ? [] : data.attachmentIds;
       if (!Array.isArray(attachmentIds) || attachmentIds.length > 10 || attachmentIds.some(id => !Number.isSafeInteger(id) || id < 1) || new Set(attachmentIds).size !== attachmentIds.length) throw new Fail("Некорректный список вложений.");
-      if (!text && !attachmentIds.length) throw new Fail("Пустое сообщение.");
+      const stickerId = data.stickerId;
+      if (stickerId !== undefined && (!Number.isSafeInteger(stickerId) || stickerId < 1 ||
+          text || attachmentIds.length || !stickers.canSend(me.id, stickerId))) throw new Fail("Стикер недоступен.", "sticker_not_found");
+      if (!text && !attachmentIds.length && stickerId === undefined) throw new Fail("Пустое сообщение.");
       const replyTo = data.replyTo === undefined || data.replyTo === null ? null : data.replyTo;
       if (replyTo !== null) {
         if (!Number.isSafeInteger(replyTo) || replyTo < 1) throw new Fail("Некорректное сообщение для ответа.");
@@ -1323,6 +1354,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
           const result = sql("INSERT INTO messages (chat_id, sender_id, text, created_at, reply_to_id) VALUES (?, ?, ?, ?, ?)")
             .run(chat.id, me.id, part, Date.now(), messages.length ? null : replyTo);   // ответом помечается только первая часть длинного текста
           const messageId = Number(result.lastInsertRowid);
+          if (stickerId !== undefined) stickers.attach(messageId, stickerId);
           if (!messages.length) for (let i = 0; i < attachmentIds.length; i++) {
             sql("INSERT INTO message_attachments (message_id, media_id, position, created_at) VALUES (?, ?, ?, ?)").run(messageId, attachmentIds[i], i, Date.now());
           }
@@ -1337,7 +1369,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       const bot = chat.type === "dm"
         ? sql("SELECT u.id FROM members m JOIN users u ON u.id = m.user_id WHERE m.chat_id = ? AND u.account_type = 'ai'").get(chat.id)
         : null;
-      if (bot && bot.id !== me.id) {
+      if (bot && bot.id !== me.id && stickerId === undefined) {
         sql("INSERT INTO ai_jobs (chat_id, user_id, message_id, created_at) VALUES (?, ?, ?, ?)")
           .run(chat.id, me.id, messages[messages.length - 1].id, Date.now());
         if (aiBridgeHandler && aiBridgeHandler.isOnline()) {
@@ -1432,6 +1464,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
               forwardedLogin, forwardedChatName
             );
           const newId = Number(result.lastInsertRowid);
+          stickers.forward(original.id, newId);
           // фото и видео пересылаются ссылкой на тот же файл: копия не занимает места, а файл не удалится, пока он нужен хоть одному сообщению
           sql(`INSERT INTO message_attachments (message_id, media_id, position, created_at)
                SELECT ?, a.media_id, a.position, ? FROM message_attachments a
@@ -1937,9 +1970,10 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
           const result = await handle(ws, data);
           push(ws, { ...result, type: "reply", rid: data.rid, ok: true });
         } catch (error) {
-          if (!(error instanceof Fail)) console.error(error);
-          push(ws, { type: "reply", rid: data.rid, ok: false, code: error instanceof Fail ? error.code : "error",
-            error: error instanceof Fail ? error.message : "Ошибка на сервере." });
+          const known = error instanceof Fail || error instanceof StickerError;
+          if (!known) console.error(error);
+          push(ws, { type: "reply", rid: data.rid, ok: false, code: known ? error.code : "error",
+            error: known ? error.message : "Ошибка на сервере." });
         } finally { waiting--; }
       });
     });
@@ -1968,12 +2002,16 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     }
   }, 30000);
 
-  function close() {
+  async function close() {
     clearInterval(heartbeat);
     clearInterval(channelPoll);
     clearInterval(aiPoll);
     for (const ws of wss.clients) ws.terminate();
-    return new Promise(done => server.close(done));
+    await Promise.all([
+      telegram.close(),
+      new Promise(done => wss.close(done)),
+      new Promise(done => server.close(done))
+    ]);
   }
 
   return { server, close };

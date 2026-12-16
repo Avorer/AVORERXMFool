@@ -760,6 +760,17 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
           (setId !== undefined && (!Number.isSafeInteger(setId) || setId < 1))) throw new Fail("Некорректная страница стикеров.");
       return setId === undefined ? stickers.listSets(me.id, after) : stickers.listItems(me.id, setId, after);
     },
+    stickerSets(ws, me) {
+      return stickers.manageSets(me.id);
+    },
+    stickerSetMove(ws, me, data) {
+      if (!Number.isSafeInteger(data.setId) || data.setId < 1) throw new Fail("Набор не найден.");
+      return stickers.moveSet(me.id, data.setId, data.direction);
+    },
+    stickerSetRemove(ws, me, data) {
+      if (!Number.isSafeInteger(data.setId) || data.setId < 1) throw new Fail("Набор не найден.");
+      return stickers.removeSet(me.id, data.setId);
+    },
     pushConfig() {
       return {
         enabled: pushService.enabled,

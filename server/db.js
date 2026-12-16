@@ -4,6 +4,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { promisify } = require("node:util");
 const { DatabaseSync } = require("node:sqlite");
+const { installStickerSchema } = require("./stickers");
 
 const scrypt = promisify(crypto.scrypt);
 const LOGIN_RE = /^[a-z0-9_.-]{3,24}$/;
@@ -404,6 +405,7 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
     CREATE INDEX IF NOT EXISTS ai_jobs_pending ON ai_jobs(status, created_at);
   `);
 
+  installStickerSchema(db);
   ensureSystemChats(db);
   return db;
 }

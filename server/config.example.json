@@ -2,6 +2,7 @@
   "port": 3000,
   "allowedOrigins": [
     "https://avorer.github.io",
+    "https://xm.avorerxml.ru",
     "https://xm.avorerx.ru"
   ]
 }

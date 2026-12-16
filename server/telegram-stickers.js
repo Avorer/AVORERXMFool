@@ -81,12 +81,12 @@ function createTelegramStickers(store, { token = process.env.XM_TELEGRAM_BOT_TOK
   }
   function showWelcome(telegramId) {
     const linked = store.isTelegramLinked(telegramId);
-    const text = "Привет! Я бот импорта стикеров AVORERXML.\\n\\n" +
-      "Что я умею:\\n" +
-      "• Импортировать стикерпаки из Telegram в вашу личную библиотеку AXML.\\n" +
-      "• Импортировать отдельные стикеры.\\n\\n" +
+    const text = "Привет! Я бот импорта стикеров AVORERXML.\n\n" +
+      "Что я умею:\n" +
+      "• Импортировать стикерпаки из Telegram в вашу личную библиотеку AXML.\n" +
+      "• Импортировать отдельные стикеры.\n\n" +
       "Как пользоваться: привяжите аккаунт AXML, затем отправьте мне стикер и выберите вариант импорта. Для целого набора у стикера должна быть информация о наборе." +
-      (linked ? "\\n\\n✅ Авторизация выполнена. Можете отправить стикер для импорта." : "");
+      (linked ? "\n\n✅ Авторизация выполнена. Можете отправить стикер для импорта." : "");
     return say(telegramId, text, linked ? undefined : [button("Войти в AXML", { callback_data: "axml_login" })])
       .then(sent => { rememberStatus(telegramId, sent); return sent; });
   }

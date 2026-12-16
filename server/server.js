@@ -11,7 +11,7 @@ const {
 const { sendEmail: sendEmailViaResend } = require("./email");
 const { createPushService } = require("./push");
 const { createMediaHandler } = require("./media");
-const { createMessageMediaHandler } = require("./message-media");
+const { createMessageMediaHandler, backfillImageSizes } = require("./message-media");
 const { createAiBridgeHandler } = require("./ai-bridge");
 
 const SESSION_MS = 30 * 24 * 3600 * 1000;
@@ -315,6 +315,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     if (typeof token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
     return sql("SELECT u.id, u.login FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?").get(sha(token), Date.now()) || null;
   }});
+  if (mediaDir) setImmediate(() => backfillImageSizes({ db, mediaDir }).catch(() => {}));   // размеры старых фото (JPEG/WebP) — в базу, чтобы клиенту не приходилось качать начало файла
   let aiBridgeHandler = null;
   const server = http.createServer(async (req, res) => {
     let parsed;

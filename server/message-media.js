@@ -3,6 +3,7 @@ const fs = require("node:fs/promises");
 const streamFs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const { imageSize } = require("./image-size");
 
 const IMAGE_MAX = 20 * 1024 * 1024;
 const VIDEO_MAX = 90 * 1024 * 1024;
@@ -20,8 +21,8 @@ function detect(buffer, kind) {
       if (!width || !height || width>12000 || height>12000 || width*height>40000000) throw new MessageMediaError("Некорректные размеры фото.");
       return {mime:"image/png",ext:".png",width,height};
     }
-    if (buffer.length>4 && buffer[0]===255 && buffer[1]===216) return {mime:"image/jpeg",ext:".jpg",width:null,height:null};
-    if (buffer.length>=30 && buffer.toString("ascii",0,4)==="RIFF" && buffer.toString("ascii",8,12)==="WEBP") return {mime:"image/webp",ext:".webp",width:null,height:null};
+    if (buffer.length>4 && buffer[0]===255 && buffer[1]===216) { const size=imageSize(buffer); return {mime:"image/jpeg",ext:".jpg",width:size?size.width:null,height:size?size.height:null}; }
+    if (buffer.length>=30 && buffer.toString("ascii",0,4)==="RIFF" && buffer.toString("ascii",8,12)==="WEBP") { const size=imageSize(buffer); return {mime:"image/webp",ext:".webp",width:size?size.width:null,height:size?size.height:null}; }
     throw new MessageMediaError("Поддерживаются фото JPEG, PNG и WebP.",415,"unsupported_format");
   }
   if (kind === "video") {
@@ -114,7 +115,10 @@ function createMessageMediaHandler({db,mediaDir,allowedOrigins=[],resolveSession
         const file=path.resolve(mediaDir,row.storage_key), root=path.resolve(mediaDir)+path.sep;
         if(!file.startsWith(root)){json(res,404,{ok:false,code:"not_found",error:"Файл не найден."},cors);return true;}
         const stat=await fs.stat(file);
-        const headers={"Content-Type":row.mime_type,"Accept-Ranges":"bytes","Cache-Control":"private, max-age=60","ETag":'"'+row.sha256+'"',"X-Content-Type-Options":"nosniff","Content-Security-Policy":"default-src 'none'; sandbox",...cors};
+        // id вложения не переиспользуется (AUTOINCREMENT), а содержимое не меняется: браузер может хранить файл долго
+        const etag='"'+row.sha256+'"';
+        const headers={"Content-Type":row.mime_type,"Accept-Ranges":"bytes","Cache-Control":"private, max-age=31536000, immutable","ETag":etag,"X-Content-Type-Options":"nosniff","Content-Security-Policy":"default-src 'none'; sandbox",...cors};
+        if(!req.headers.range && (req.headers["if-none-match"]||"").split(",").some(tag=>tag.trim()===etag||tag.trim()==="W/"+etag)){res.writeHead(304,{...headers});res.end();return true;}
         let start=0,end=stat.size-1,status=200;
         const range=req.headers.range;
         if(range) {
@@ -152,4 +156,30 @@ function createMessageMediaHandler({db,mediaDir,allowedOrigins=[],resolveSession
     }
   };
 }
-module.exports={IMAGE_MAX,VIDEO_MAX,MessageMediaError,detect,createMessageMediaHandler};
+// Размеры для фото, загруженных до того, как сервер научился их определять (JPEG и WebP): читаем начало файла и записываем в базу.
+// Клиент берёт размеры из вложения и не запрашивает ради них кусок файла.
+async function backfillImageSizes({db,mediaDir,batch=100}) {
+  if(!mediaDir) return 0;
+  const root=path.resolve(mediaDir)+path.sep;
+  let lastId=0,updated=0;
+  for(;;) {
+    const rows=db.prepare("SELECT id,storage_key FROM media_files WHERE media_type='image' AND status='ready' AND (width IS NULL OR height IS NULL) AND id>? ORDER BY id LIMIT ?").all(lastId,batch);
+    if(!rows.length) return updated;
+    for(const row of rows) {
+      lastId=row.id;
+      const file=path.resolve(mediaDir,row.storage_key);
+      if(!file.startsWith(root)) continue;
+      let handle=null;
+      try {
+        handle=await fs.open(file,"r");
+        const buffer=Buffer.alloc(262144);
+        const {bytesRead}=await handle.read(buffer,0,buffer.length,0);
+        const size=imageSize(buffer.subarray(0,bytesRead));
+        if(size) { db.prepare("UPDATE media_files SET width=?,height=?,updated_at=? WHERE id=?").run(size.width,size.height,Date.now(),row.id); updated++; }
+      } catch(e) { /* файла нет или он повреждён: пропускаем */ }
+      finally { if(handle) await handle.close().catch(()=>{}); }
+    }
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+}
+module.exports={IMAGE_MAX,VIDEO_MAX,MessageMediaError,detect,createMessageMediaHandler,backfillImageSizes};

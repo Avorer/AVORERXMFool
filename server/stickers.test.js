@@ -124,7 +124,7 @@ test("бот привязывает только исходный Telegram и и
   async function importMode(mode, index) {
     tg.add({ message: privateMessage(TELEGRAM, { sticker: STATIC }) });
     const choices = await eventually(() => tg.messages.filter(m =>
-      m.reply_markup?.inline_keyboard?.[0]?.some(b => b.callback_data?.startsWith("axml:" + mode + ":")))[0]);
+      m.reply_markup?.inline_keyboard?.[0]?.some(b => b.callback_data?.startsWith("axml:" + mode + ":"))).at(-1));
     if (mode === "set") {
       assert.match(choices.text, /Этот стикер уже есть в библиотеке/);
       assert.equal(choices.reply_markup.inline_keyboard[0].length, 1);
@@ -222,6 +222,8 @@ test("личная библиотека ограничена 30 наборами
     store.enqueue(String(TELEGRAM), offer.id, "set");
     const job = store.claim();
     await store.importJob(job, telegram);
+    // Проверяем лимит библиотеки независимо от отдельного ограничения частоты импорта.
+    db.prepare("UPDATE sticker_import_jobs SET updated_at=0 WHERE user_id=? AND status='succeeded'").run(user);
   }
   const sets = store.listSets(user, 0).items;
   assert.equal(sets.length, 30);

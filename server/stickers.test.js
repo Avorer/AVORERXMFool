@@ -96,9 +96,9 @@ test("бот привязывает только исходный Telegram и и
 
   tg.add({ message: privateMessage(TELEGRAM, { text: "/start" }) });
   const welcome = await eventually(() => tg.messages.find(m => m.text.startsWith("Привет! Я бот импорта стикеров")));
-  assert.equal(welcome.text.split("\\n\\n")[0], "Привет! Я бот импорта стикеров AVORERXML.");
-  assert.match(welcome.text, /• Импортировать стикерпаки из Telegram в вашу личную библиотеку AXML\\.\\n• Импортировать отдельные стикеры\\./);
-  assert.match(welcome.text, /Как пользоваться: привяжите аккаунт AXML, затем отправьте мне стикер и выберите вариант импорта\\. Для целого набора у стикера должна быть информация о наборе\\./);
+  assert.equal(welcome.text.split("\n\n")[0], "Привет! Я бот импорта стикеров AVORERXML.");
+  assert.match(welcome.text, /• Импортировать стикерпаки из Telegram в вашу личную библиотеку AXML\.\n• Импортировать отдельные стикеры\./);
+  assert.match(welcome.text, /Как пользоваться: привяжите аккаунт AXML, затем отправьте мне стикер и выберите вариант импорта\. Для целого набора у стикера должна быть информация о наборе\./);
   assert.equal(welcome.reply_markup.inline_keyboard[0][0].callback_data, "axml_login");
   callback("axml_login");
   const offer = await eventually(() => tg.messages.find(m => m.reply_markup?.inline_keyboard[0][0].url));

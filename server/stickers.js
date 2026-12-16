@@ -282,11 +282,14 @@ function createStickerStore({ db, mediaDir, allowedOrigins, resolveSession }) {
         sql("INSERT OR IGNORE INTO user_sticker_sets (user_id,set_id,added_at) VALUES (?,?,?)")
           .run(job.user_id, set.id, Date.now());
         let removedTitle = "";
-        const count = sql("SELECT COUNT(*) AS n FROM user_sticker_sets WHERE user_id=?").get(job.user_id).n;
+        const count = sql(`SELECT COUNT(*) AS n FROM user_sticker_sets u
+          JOIN sticker_sets s ON s.id=u.set_id
+          WHERE u.user_id=? AND s.source_key NOT LIKE 'single:%'`).get(job.user_id).n;
         if (count > MAX_USER_SETS) {
           const oldest = sql(`SELECT s.id,s.title FROM user_sticker_sets u
             JOIN sticker_sets s ON s.id=u.set_id WHERE u.user_id=?
-            ORDER BY u.added_at ASC,s.id ASC LIMIT 1`).get(job.user_id);
+            AND s.source_key NOT LIKE 'single:%'
+            ORDER BY u.added_at ASC,u.rowid ASC LIMIT 1`).get(job.user_id);
           if (oldest && oldest.id !== set.id) {
             removedTitle = oldest.title;
             sql("DELETE FROM user_sticker_sets WHERE user_id=? AND set_id=?").run(job.user_id, oldest.id);

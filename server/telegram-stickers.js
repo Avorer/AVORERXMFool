@@ -9,7 +9,7 @@ function createTelegramStickers(store, { token = process.env.XM_TELEGRAM_BOT_TOK
   const enabled = typeof token === "string" && /^\d{5,20}:[A-Za-z0-9_-]{20,100}$/.test(token);
   let username = "", active = 0, loop = null;
   const jobs = new Set();
-  const loginMessages = new Map();
+  const statusMessages = new Map();
   const stopped = () => controller.signal.aborted;
   const signal = ms => AbortSignal.any([controller.signal, AbortSignal.timeout(ms)]);
 
@@ -59,9 +59,16 @@ function createTelegramStickers(store, { token = process.env.XM_TELEGRAM_BOT_TOK
     chat_id: chat, text, ...(buttons ? { reply_markup: { inline_keyboard: [buttons] } } : {})
   });
   const answer = (id, text) => call("answerCallbackQuery", { callback_query_id: id, text });
-  const editMessage = (chat, messageId, text) => call("editMessageText", {
-    chat_id: chat, message_id: messageId, text
-  });
+  async function editMessage(chat, messageId, text) {
+    await call("editMessageReplyMarkup", { chat_id: chat, message_id: messageId, reply_markup: { inline_keyboard: [] } });
+    return call("editMessageText", { chat_id: chat, message_id: messageId, text });
+  }
+  function rememberStatus(telegramId, sent) {
+    if (!Number.isSafeInteger(sent?.message_id)) return;
+    const messages = statusMessages.get(telegramId) || new Set();
+    messages.add(sent.message_id);
+    statusMessages.set(telegramId, messages);
+  }
   const privateUser = (message, user) => message?.chat?.type === "private" && user?.is_bot === false &&
     Number.isSafeInteger(user.id) && user.id > 0 && message.chat.id === user.id;
 
@@ -69,7 +76,7 @@ function createTelegramStickers(store, { token = process.env.XM_TELEGRAM_BOT_TOK
     const url = SITE + "#telegram_link=" + store.beginLink(telegramId);
     const sent = await say(telegramId, "Для привязки откройте сайт AVORERXML, войдите в свой аккаунт и подтвердите подключение. Ссылка действует 5 минут.",
       [button("Войти в AXML", { url })]);
-    if (Number.isSafeInteger(sent?.message_id)) loginMessages.set(telegramId, sent.message_id);
+    rememberStatus(telegramId, sent);
     return sent;
   }
   function showWelcome(telegramId) {
@@ -83,7 +90,8 @@ function createTelegramStickers(store, { token = process.env.XM_TELEGRAM_BOT_TOK
       "Как пользоваться: привяжите аккаунт AXML, затем отправьте мне стикер и выберите вариант импорта. " +
       "Для целого набора у стикера должна быть информация о наборе.\n\n" +
       (linked ? "✅ Авторизация выполнена. Можете отправить стикер для импорта." : "Сначала привяжите аккаунт AVORERXML кнопкой ниже.");
-    return say(telegramId, text, linked ? undefined : [button("Войти в AXML", { callback_data: "axml_login" })]);
+    return say(telegramId, text, linked ? undefined : [button("Войти в AXML", { callback_data: "axml_login" })])
+      .then(sent => { rememberStatus(telegramId, sent); return sent; });
   }
   function pump() {
     while (!stopped() && active < 2) {
@@ -147,13 +155,13 @@ function createTelegramStickers(store, { token = process.env.XM_TELEGRAM_BOT_TOK
         await say(telegramId, error.message);
         return;
       }
-      const loginMessageId = loginMessages.get(telegramId);
-      if (loginMessageId) {
-        await editMessage(telegramId, loginMessageId, "✅ Авторизация выполнена! Telegram подключён к AVORERXML. Теперь отправьте стикер, чтобы импортировать его.")
-          .catch(() => {});
-        loginMessages.delete(telegramId);
+      const status = "✅ Авторизация выполнена! Telegram подключён к AVORERXML. Теперь отправьте стикер, чтобы импортировать его.";
+      const messages = statusMessages.get(telegramId);
+      if (messages?.size) {
+        await Promise.all([...messages].map(id => editMessage(telegramId, id, status).catch(() => {})));
+        statusMessages.delete(telegramId);
       } else {
-        await say(telegramId, "✅ Авторизация выполнена! Telegram подключён к AVORERXML. Отправьте стикер, чтобы импортировать его.");
+        await say(telegramId, status);
       }
     } else if (/^\/(?:start|help)(?:@[\w]+)?$/.test(text)) {
       await showWelcome(telegramId);

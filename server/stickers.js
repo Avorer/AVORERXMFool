@@ -344,6 +344,7 @@ function createStickerStore({ db, mediaDir, allowedOrigins, resolveSession }) {
   return {
     beginLink, authorizeLink, completeLink, revoke, offer, enqueue, claim, importJob, fail, prune, recover,
     linked: userId => !!sql("SELECT 1 FROM telegram_bot_links WHERE user_id=?").get(userId),
+    isTelegramLinked: telegramId => !!sql("SELECT 1 FROM telegram_bot_links WHERE telegram_id=?").get(String(telegramId)),
     listSets, listItems, forMessage, attach, forward, handleMedia,
     canSend: (userId, id) => !!sql(libraryAccess).get(id, userId)
   };

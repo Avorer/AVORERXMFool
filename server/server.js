@@ -763,6 +763,9 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     stickerSets(ws, me) {
       return stickers.manageSets(me.id);
     },
+    stickerRecent(ws, me) {
+      return stickers.recent(me.id);
+    },
     stickerSetMove(ws, me, data) {
       if (!Number.isSafeInteger(data.setId) || data.setId < 1) throw new Fail("Набор не найден.");
       return stickers.moveSet(me.id, data.setId, data.direction);

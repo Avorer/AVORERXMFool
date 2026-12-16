@@ -83,13 +83,10 @@ function createTelegramStickers(store, { token = process.env.XM_TELEGRAM_BOT_TOK
     const linked = store.isTelegramLinked(telegramId);
     const text = "Привет! Я бот импорта стикеров AVORERXML.\n\n" +
       "Что я умею:\n" +
-      "• импортировать отдельные статические, анимированные и видео-стикеры;\n" +
-      "• импортировать целый набор, если Telegram передал данные набора;\n" +
-      "• сохранять стикеры в вашу личную библиотеку AVORERXML;\n" +
-      "• помогать переносить их в личные и групповые чаты AXML.\n\n" +
-      "Как пользоваться: привяжите аккаунт AXML, затем отправьте мне стикер и выберите вариант импорта. " +
-      "Для целого набора у стикера должна быть информация о наборе.\n\n" +
-      (linked ? "✅ Авторизация выполнена. Можете отправить стикер для импорта." : "Сначала привяжите аккаунт AVORERXML кнопкой ниже.");
+      "• Импортировать стикерпаки из Telegram в вашу личную библиотеку AXML.\n" +
+      "• Импортировать отдельные стикеры.\n\n" +
+      "Как пользоваться: привяжите аккаунт AXML, затем отправьте мне стикер и выберите вариант импорта. Для целого набора у стикера должна быть информация о наборе." +
+      (linked ? "\n\n✅ Авторизация выполнена. Можете отправить стикер для импорта." : "");
     return say(telegramId, text, linked ? undefined : [button("Войти в AXML", { callback_data: "axml_login" })])
       .then(sent => { rememberStatus(telegramId, sent); return sent; });
   }
@@ -119,9 +116,12 @@ function createTelegramStickers(store, { token = process.env.XM_TELEGRAM_BOT_TOK
       await say(job.telegram_id, text).catch(() => {});
       return;
     }
-    await say(job.telegram_id, job.import_mode === "set"
+    const limitNotice = result.removedTitle
+      ? " Лимит библиотеки — 30 наборов: самый старый набор «" + result.removedTitle + "» удалён."
+      : "";
+    await say(job.telegram_id, (job.import_mode === "set"
       ? "Набор «" + result.title + "» добавлен в AXML. Стикеров в наборе: " + result.count + "."
-      : "Стикер добавлен в AXML. Откройте «Стикеры» в меню вложений.").catch(() => {});
+      : "Стикер добавлен в AXML. Откройте «Стикеры» в меню вложений.") + limitNotice).catch(() => {});
   }
   async function onUpdate(update) {
     const callback = update.callback_query;
@@ -177,9 +177,19 @@ function createTelegramStickers(store, { token = process.env.XM_TELEGRAM_BOT_TOK
         await say(telegramId, "Для импорта сначала привяжите аккаунт AVORERXML. Нажмите /start, чтобы увидеть приветствие и кнопку авторизации.");
         return;
       }
-      const buttons = [button("Один стикер", { callback_data: "axml:one:" + offer.id })];
+      if (offer.alreadyAdded) {
+        await say(telegramId, "Набор «" + offer.setTitle + "» уже добавлен в вашу библиотеку AXML.");
+        return;
+      }
+      if (offer.alreadyAddedSticker) {
+        await say(telegramId, "Этот стикер уже добавлен в вашу библиотеку AXML.");
+        return;
+      }
+      const buttons = offer.singleAlreadyAdded ? [] : [button("Один стикер", { callback_data: "axml:one:" + offer.id })];
       if (offer.hasSet) buttons.push(button("Весь набор", { callback_data: "axml:set:" + offer.id }));
-      await say(telegramId, "Что импортировать?", buttons);
+      await say(telegramId, offer.singleAlreadyAdded
+        ? "Этот стикер уже есть в библиотеке. Импортировать весь набор?"
+        : "Что импортировать?", buttons);
     }
   }
   async function poll() {

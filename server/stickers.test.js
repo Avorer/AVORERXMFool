@@ -96,7 +96,9 @@ test("бот привязывает только исходный Telegram и и
 
   tg.add({ message: privateMessage(TELEGRAM, { text: "/start" }) });
   const welcome = await eventually(() => tg.messages.find(m => m.text.startsWith("Привет! Я бот импорта стикеров")));
-  assert.match(welcome.text, /личную библиотеку AVORERXML/);
+  assert.equal(welcome.text.split("\n\n")[0], "Привет! Я бот импорта стикеров AVORERXML.");
+  assert.match(welcome.text, /• Импортировать стикерпаки из Telegram в вашу личную библиотеку AXML\.\n• Импортировать отдельные стикеры\./);
+  assert.match(welcome.text, /Как пользоваться: привяжите аккаунт AXML, затем отправьте мне стикер и выберите вариант импорта\. Для целого набора у стикера должна быть информация о наборе\./);
   assert.equal(welcome.reply_markup.inline_keyboard[0][0].callback_data, "axml_login");
   callback("axml_login");
   const offer = await eventually(() => tg.messages.find(m => m.reply_markup?.inline_keyboard[0][0].url));
@@ -121,7 +123,12 @@ test("бот привязывает только исходный Telegram и и
 
   async function importMode(mode, index) {
     tg.add({ message: privateMessage(TELEGRAM, { sticker: STATIC }) });
-    const choices = await eventually(() => tg.messages.filter(m => m.text === "Что импортировать?")[index]);
+    const choices = await eventually(() => tg.messages.filter(m =>
+      m.reply_markup?.inline_keyboard?.[0]?.some(b => b.callback_data?.startsWith("axml:" + mode + ":")))[0]);
+    if (mode === "set") {
+      assert.match(choices.text, /Этот стикер уже есть в библиотеке/);
+      assert.equal(choices.reply_markup.inline_keyboard[0].length, 1);
+    }
     callback(choices.reply_markup.inline_keyboard[0].find(b => b.callback_data.startsWith("axml:" + mode + ":")).callback_data,
       tg.messages.indexOf(choices) + 1);
     const queuedEdit = await eventually(() => tg.edits.find(m => m.text === "⏳ Импорт поставлен в очередь."));
@@ -131,6 +138,9 @@ test("бот привязывает только исходный Telegram и и
   }
   await importMode("one", 0);
   await importMode("set", 1);
+  tg.add({ message: privateMessage(TELEGRAM, { sticker: STATIC }) });
+  await eventually(() => tg.messages.find(m => m.text === "Набор «Тестовый набор» уже добавлен в вашу библиотеку AXML."));
+  assert.equal(tg.messages.filter(m => m.reply_markup?.inline_keyboard?.[0]?.some(b => b.callback_data?.startsWith("axml:"))).length, 2);
   const sets = (await alice.req("stickerLibrary")).items;
   assert.deepEqual(sets.map(set => set.title), ["Отдельные стикеры", "Тестовый набор"]);
   const entries = (await alice.req("stickerLibrary", { setId: sets[1].id })).items;
@@ -190,4 +200,33 @@ test("просроченный токен, неверный формат и от
   assert.equal(db.prepare("SELECT status FROM sticker_import_jobs WHERE id=?").get(running.id).status, "cancelled");
   assert.deepEqual(store.listSets(user, 0).items, []);
   assert.deepEqual(await fs.readdir(path.join(mediaDir, "stickers")), []);
+});
+
+
+test("личная библиотека ограничена 30 наборами и удаляет самый старый", async t => {
+  const db = openDb(":memory:");
+  const mediaDir = await fs.mkdtemp(path.join(os.tmpdir(), "axml-stickers-limit-"));
+  t.after(async () => { db.close(); await fs.rm(mediaDir, { recursive: true, force: true }); });
+  const user = Number(db.prepare("INSERT INTO users (login,password,created_at) VALUES ('alice','test',0)").run().lastInsertRowid);
+  const store = createStickerStore({ db, mediaDir, allowedOrigins: [] });
+  const token = store.authorizeLink(user, store.beginLink(String(TELEGRAM)));
+  store.completeLink(String(TELEGRAM), token);
+  const telegram = {
+    async getStickerSet(name) { return { name, title: name, sticker_type: "regular", stickers: [STATIC] }; },
+    async download() { return PNG; }
+  };
+  for (let i = 1; i <= 31; i++) {
+    const source = { ...STATIC, set_name: "Pack" + i };
+    const offer = store.offer(String(TELEGRAM), source);
+    assert.ok(offer?.id, "предложение импорта набора " + i);
+    store.enqueue(String(TELEGRAM), offer.id, "set");
+    const job = store.claim();
+    await store.importJob(job, telegram);
+  }
+  const sets = store.listSets(user, 0).items;
+  assert.equal(sets.length, 30);
+  assert.equal(sets[0].title, "Pack2");
+  assert.equal(sets.at(-1).title, "Pack31");
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM user_sticker_sets WHERE user_id=?").get(user).n, 30);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sticker_sets WHERE source_key='telegram:pack1'").get().n, 0);
 });

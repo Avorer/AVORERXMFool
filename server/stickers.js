@@ -188,10 +188,16 @@ function createStickerStore({ db, mediaDir, allowedOrigins, resolveSession }) {
     if (!link) return null;
     const source = stickerSource(sticker);
     if (source.setName) {
-      const existingSet = sql(`SELECT s.title FROM user_sticker_sets u
+      const existingSet = sql(`SELECT s.id,s.title FROM user_sticker_sets u
         JOIN sticker_sets s ON s.id=u.set_id
         WHERE u.user_id=? AND s.source_key=?`).get(link.user_id, "telegram:" + source.setName.toLowerCase());
-      if (existingSet) return { alreadyAdded: true, setTitle: existingSet.title };
+      if (existingSet) {
+        const now = Date.now(), id = randomBytes(12).toString("base64url");
+        sql("DELETE FROM sticker_import_jobs WHERE user_id=? AND status='offered'").run(link.user_id);
+        sql(`INSERT INTO sticker_import_jobs (id,user_id,telegram_id,grant_id,status,payload,created_at,updated_at)
+          VALUES (?,?,?,?,'offered',?,?,?)`).run(id, link.user_id, telegramId, link.grant_id, JSON.stringify(source), now, now);
+        return { alreadyAdded: true, setTitle: existingSet.title, id };
+      }
     }
     const existingSticker = sql(`SELECT 1 FROM user_sticker_sets u
       JOIN sticker_set_items i ON i.set_id=u.set_id
@@ -209,7 +215,8 @@ function createStickerStore({ db, mediaDir, allowedOrigins, resolveSession }) {
       const job = sql(`SELECT j.* FROM sticker_import_jobs j JOIN telegram_bot_links l ON l.grant_id=j.grant_id
         WHERE j.id=? AND j.telegram_id=? AND j.status='offered' AND j.created_at>?`).get(id, telegramId, Date.now() - offerTtl);
       if (!job) throw new StickerError("Выбор устарел. Отправьте стикер ещё раз.");
-      if (mode === "set" && !JSON.parse(job.payload).setName) throw new StickerError("У стикера нет набора.");
+      if (["set", "update"].includes(mode) && !JSON.parse(job.payload).setName)
+        throw new StickerError("У стикера нет набора.");
       if (sql("SELECT 1 FROM sticker_import_jobs WHERE user_id=? AND status IN ('queued','importing')").get(job.user_id))
         throw new StickerError("Дождитесь окончания текущего импорта.");
       const recent = sql(`SELECT COUNT(*) AS n FROM sticker_import_jobs WHERE user_id=? AND updated_at>?
@@ -230,7 +237,7 @@ function createStickerStore({ db, mediaDir, allowedOrigins, resolveSession }) {
       WHERE j.id=? AND j.status='importing'`).get(job.id);
   }
   async function importJob(job, telegram) {
-    const source = JSON.parse(job.payload), wholeSet = job.import_mode === "set";
+    const source = JSON.parse(job.payload), wholeSet = ["set", "update"].includes(job.import_mode);
     if (!mayImport(job)) throw new StickerError("Доступ к импорту отозван.");
     const pack = wholeSet ? await telegram.getStickerSet(source.setName) : null;
     if (wholeSet && (!pack || !Array.isArray(pack.stickers) || !pack.stickers.length ||
@@ -269,6 +276,10 @@ function createStickerStore({ db, mediaDir, allowedOrigins, resolveSession }) {
         const type = pack && ["regular", "mask", "custom_emoji"].includes(pack.sticker_type) ? pack.sticker_type : "regular";
         const set = sql(`INSERT INTO sticker_sets (source_key,title,sticker_type) VALUES (?,?,?)
           ON CONFLICT(source_key) DO UPDATE SET title=excluded.title,sticker_type=excluded.sticker_type RETURNING id`).get(setKey, title, type);
+        const previousIds = job.import_mode === "update"
+          ? sql("SELECT sticker_id FROM sticker_set_items WHERE set_id=?").all(set.id).map(row => row.sticker_id)
+          : [];
+        const currentIds = [];
         for (const item of items) {
           if (item.temporary) {
             renameSync(item.temporary, path.join(root, item.key));
@@ -277,7 +288,25 @@ function createStickerStore({ db, mediaDir, allowedOrigins, resolveSession }) {
           const id = item.id ?? sql(`INSERT INTO stickers (telegram_file_id,emoji,format,storage_key,width,height) VALUES (?,?,?,?,?,?)
             ON CONFLICT(telegram_file_id) DO UPDATE SET format=excluded.format,storage_key=excluded.storage_key RETURNING id`)
             .get(item.uniqueId, item.emoji, item.format, item.key, item.width, item.height).id;
+          currentIds.push(id);
           sql("INSERT OR IGNORE INTO sticker_set_items (set_id,sticker_id) VALUES (?,?)").run(set.id, id);
+        }
+        let added = 0, removed = 0;
+        if (job.import_mode === "update") {
+          const current = new Set(currentIds);
+          const previous = new Set(previousIds);
+          added = currentIds.filter(id => !previous.has(id)).length;
+          removed = previousIds.filter(id => !current.has(id)).length;
+          for (const id of previousIds) {
+            if (!current.has(id)) sql("DELETE FROM sticker_set_items WHERE set_id=? AND sticker_id=?").run(set.id, id);
+          }
+          const orphaned = sql(`SELECT id,storage_key FROM stickers s
+            WHERE NOT EXISTS (SELECT 1 FROM sticker_set_items i WHERE i.sticker_id=s.id)
+              AND NOT EXISTS (SELECT 1 FROM message_stickers m WHERE m.sticker_id=s.id)`).all();
+          for (const item of orphaned) {
+            cleanupKeys.add(item.storage_key);
+            sql("DELETE FROM stickers WHERE id=?").run(item.id);
+          }
         }
         sql("INSERT OR IGNORE INTO user_sticker_sets (user_id,set_id,added_at) VALUES (?,?,?)")
           .run(job.user_id, set.id, Date.now());
@@ -305,7 +334,7 @@ function createStickerStore({ db, mediaDir, allowedOrigins, resolveSession }) {
           }
         }
         sql("UPDATE sticker_import_jobs SET status='succeeded',payload=NULL,updated_at=? WHERE id=?").run(Date.now(), job.id);
-        return { count: items.length, title, removedTitle };
+        return { count: items.length, title, removedTitle, added, removed };
       });
       for (const key of cleanupKeys) {
         if (sql("SELECT 1 FROM stickers WHERE storage_key=?").get(key)) continue;

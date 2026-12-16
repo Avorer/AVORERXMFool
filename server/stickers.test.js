@@ -15,13 +15,15 @@ const TELEGRAM = 521_000_123_456;
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0Z8AAAAASUVORK5CYII=", "base64");
 const ANIMATION = { v: "5.7.4", fr: 30, ip: 0, op: 30, w: 512, h: 512, layers: [] };
 const STATIC = { file_id: "static", file_unique_id: "unique_static", set_name: "TestPack", width: 1, height: 1, emoji: "😺" };
+const EXTRA = { file_id: "extra", file_unique_id: "unique_extra", set_name: "TestPack", width: 1, height: 1, emoji: "😸" };
 const ANIMATED = { file_id: "moving", file_unique_id: "unique_moving", width: 512, height: 512, is_animated: true };
 
 function fakeTelegram() {
   const updates = [], messages = [], edits = [];
-  let updateId = 0;
+  let updateId = 0, stickerPack = [STATIC, ANIMATED];
   return {
     messages, edits,
+    setStickerPack(stickers) { stickerPack = stickers; },
     add: update => updates.push({ ...update, update_id: ++updateId }),
     async fetchImpl(url, options) {
       const method = url.split("/").pop();
@@ -37,8 +39,8 @@ function fakeTelegram() {
       if (method === "answerCallbackQuery") return response(true);
       if (method === "sendMessage") { messages.push(body); return response({ message_id: messages.length }); }
       if (method === "editMessageText" || method === "editMessageReplyMarkup") { edits.push({ method, ...body }); return response(true); }
-      if (method === "getStickerSet") return response({ name: "TestPack", title: "Тестовый набор", stickers: [STATIC, ANIMATED] });
-      if (method === "getFile") return response({ file_path: body.file_id === "static" ? "stickers/static.png" : "stickers/moving.tgs" });
+      if (method === "getStickerSet") return response({ name: "TestPack", title: "Тестовый набор", sticker_type: "regular", stickers: stickerPack });
+      if (method === "getFile") return response({ file_path: body.file_id === "moving" ? "stickers/moving.tgs" : "stickers/static.png" });
       throw new Error("Неожиданный метод " + method);
     }
   };
@@ -140,8 +142,11 @@ test("бот привязывает только исходный Telegram и и
   await importMode("one", 0);
   await importMode("set", 1);
   tg.add({ message: privateMessage(TELEGRAM, { sticker: STATIC }) });
-  await eventually(() => tg.messages.find(m => m.text === "Набор «Тестовый набор» уже добавлен в вашу библиотеку AXML."));
-  assert.equal(tg.messages.filter(m => m.reply_markup?.inline_keyboard?.[0]?.some(b => b.callback_data?.startsWith("axml:"))).length, 2);
+  const duplicateOffer = await eventually(() => tg.messages.find(m =>
+    m.text?.startsWith("Набор «Тестовый набор» уже добавлен в вашу библиотеку AXML.")));
+  assert.equal(duplicateOffer.reply_markup.inline_keyboard[0][0].text, "Обновить стикерпак");
+  assert.ok(duplicateOffer.reply_markup.inline_keyboard[0][0].callback_data.startsWith("axml:update:"));
+  assert.equal(tg.messages.filter(m => m.reply_markup?.inline_keyboard?.[0]?.some(b => b.callback_data?.startsWith("axml:"))).length, 3);
   const sets = (await alice.req("stickerLibrary")).items;
   assert.deepEqual(sets.map(set => set.title), ["Отдельные стикеры", "Тестовый набор"]);
   const entries = (await alice.req("stickerLibrary", { setId: sets[1].id })).items;
@@ -169,6 +174,27 @@ test("бот привязывает только исходный Telegram и и
   assert.ok(forwarded.ok, forwarded.error);
   assert.equal(forwarded.messages[0].sticker.id, entries[1].id);
   assert.equal((await fetch(file(entries[1]), { headers: headers(carol) })).status, 200);
+
+  // The pack was edited in Telegram: one sticker disappeared and another was added.
+  tg.setStickerPack([STATIC, EXTRA]);
+  const updateStart = tg.messages.length;
+  tg.add({ message: privateMessage(TELEGRAM, { sticker: STATIC }) });
+  const updateOffer = await eventually(() => tg.messages.slice(updateStart).find(m =>
+    m.reply_markup?.inline_keyboard?.[0]?.some(b => b.callback_data?.startsWith("axml:update:"))));
+  const updateData = updateOffer.reply_markup.inline_keyboard[0][0].callback_data;
+  callback(updateData, tg.messages.indexOf(updateOffer) + 1);
+  await eventually(() => tg.messages.find(m => m.text === "Стикерпак «Тестовый набор» обновлён. Добавлено новых: 1, удалено: 1."));
+  const refreshed = (await alice.req("stickerLibrary", { setId: sets[1].id })).items;
+  assert.deepEqual(refreshed.map(item => item.format), ["png", "png"]);
+
+  // A second refresh with no changes must report zero additions and removals.
+  const secondUpdateStart = tg.messages.length;
+  tg.add({ message: privateMessage(TELEGRAM, { sticker: STATIC }) });
+  const secondOffer = await eventually(() => tg.messages.slice(secondUpdateStart).find(m =>
+    m.reply_markup?.inline_keyboard?.[0]?.some(b => b.callback_data?.startsWith("axml:update:"))));
+  callback(secondOffer.reply_markup.inline_keyboard[0][0].callback_data, tg.messages.indexOf(secondOffer) + 1);
+  await eventually(() => tg.messages.find(m => m.text === "Новых стикеров не добавлено, удалённых: 0."));
+
   assert.equal((await alice.req("telegramStickerRevoke")).linked, false);
   assert.equal((await alice.req("stickerLibrary")).items.length, 2);
   tg.add({ message: privateMessage(TELEGRAM, { sticker: STATIC }) });

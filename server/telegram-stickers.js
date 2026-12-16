@@ -119,9 +119,18 @@ function createTelegramStickers(store, { token = process.env.XM_TELEGRAM_BOT_TOK
     const limitNotice = result.removedTitle
       ? " Лимит библиотеки — 30 наборов: самый старый набор «" + result.removedTitle + "» удалён."
       : "";
-    await say(job.telegram_id, (job.import_mode === "set"
-      ? "Набор «" + result.title + "» добавлен в AXML. Стикеров в наборе: " + result.count + "."
-      : "Стикер добавлен в AXML. Откройте «Стикеры» в меню вложений.") + limitNotice).catch(() => {});
+    let message;
+    if (job.import_mode === "update") {
+      message = result.added === 0 && result.removed === 0
+        ? "Новых стикеров не добавлено, удалённых: 0."
+        : "Стикерпак «" + result.title + "» обновлён. Добавлено новых: " + result.added +
+          ", удалено: " + result.removed + ".";
+    } else {
+      message = job.import_mode === "set"
+        ? "Набор «" + result.title + "» добавлен в AXML. Стикеров в наборе: " + result.count + "."
+        : "Стикер добавлен в AXML. Откройте «Стикеры» в меню вложений.";
+    }
+    await say(job.telegram_id, message + limitNotice).catch(() => {});
   }
   async function onUpdate(update) {
     const callback = update.callback_query;
@@ -132,7 +141,7 @@ function createTelegramStickers(store, { token = process.env.XM_TELEGRAM_BOT_TOK
         await showLogin(telegramId);
         return;
       }
-      const choice = /^axml:(one|set):([A-Za-z0-9_-]{16})$/.exec(callback.data || "");
+      const choice = /^axml:(one|set|update):([A-Za-z0-9_-]{16})$/.exec(callback.data || "");
       if (!choice) return;
       let notice = "Импорт поставлен в очередь.";
       let queued = false;
@@ -178,7 +187,8 @@ function createTelegramStickers(store, { token = process.env.XM_TELEGRAM_BOT_TOK
         return;
       }
       if (offer.alreadyAdded) {
-        await say(telegramId, "Набор «" + offer.setTitle + "» уже добавлен в вашу библиотеку AXML.");
+        await say(telegramId, "Набор «" + offer.setTitle + "» уже добавлен в вашу библиотеку AXML. Проверить изменения в Telegram?",
+          [button("Обновить стикерпак", { callback_data: "axml:update:" + offer.id })]);
         return;
       }
       if (offer.alreadyAddedSticker) {

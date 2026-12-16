@@ -142,8 +142,11 @@ test("бот привязывает только исходный Telegram и и
   await importMode("one", 0);
   await importMode("set", 1);
   tg.add({ message: privateMessage(TELEGRAM, { sticker: STATIC }) });
-  await eventually(() => tg.messages.find(m => m.text === "Набор «Тестовый набор» уже добавлен в вашу библиотеку AXML."));
-  assert.equal(tg.messages.filter(m => m.reply_markup?.inline_keyboard?.[0]?.some(b => b.callback_data?.startsWith("axml:"))).length, 2);
+  const duplicateOffer = await eventually(() => tg.messages.find(m =>
+    m.text?.startsWith("Набор «Тестовый набор» уже добавлен в вашу библиотеку AXML.")));
+  assert.equal(duplicateOffer.reply_markup.inline_keyboard[0][0].text, "Обновить стикерпак");
+  assert.ok(duplicateOffer.reply_markup.inline_keyboard[0][0].callback_data.startsWith("axml:update:"));
+  assert.equal(tg.messages.filter(m => m.reply_markup?.inline_keyboard?.[0]?.some(b => b.callback_data?.startsWith("axml:"))).length, 3);
   const sets = (await alice.req("stickerLibrary")).items;
   assert.deepEqual(sets.map(set => set.title), ["Отдельные стикеры", "Тестовый набор"]);
   const entries = (await alice.req("stickerLibrary", { setId: sets[1].id })).items;

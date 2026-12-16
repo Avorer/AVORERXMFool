@@ -9,6 +9,7 @@ function createTelegramStickers(store, { token = process.env.XM_TELEGRAM_BOT_TOK
   const enabled = typeof token === "string" && /^\d{5,20}:[A-Za-z0-9_-]{20,100}$/.test(token);
   let username = "", active = 0, loop = null;
   const jobs = new Set();
+  const loginMessages = new Map();
   const stopped = () => controller.signal.aborted;
   const signal = ms => AbortSignal.any([controller.signal, AbortSignal.timeout(ms)]);
 
@@ -58,13 +59,31 @@ function createTelegramStickers(store, { token = process.env.XM_TELEGRAM_BOT_TOK
     chat_id: chat, text, ...(buttons ? { reply_markup: { inline_keyboard: [buttons] } } : {})
   });
   const answer = (id, text) => call("answerCallbackQuery", { callback_query_id: id, text });
+  const editMessage = (chat, messageId, text) => call("editMessageText", {
+    chat_id: chat, message_id: messageId, text
+  });
   const privateUser = (message, user) => message?.chat?.type === "private" && user?.is_bot === false &&
     Number.isSafeInteger(user.id) && user.id > 0 && message.chat.id === user.id;
 
-  function showLogin(telegramId) {
+  async function showLogin(telegramId) {
     const url = SITE + "#telegram_link=" + store.beginLink(telegramId);
-    return say(telegramId, "Войдите на сайте AXML и подтвердите привязку. Ссылка действует 5 минут.",
+    const sent = await say(telegramId, "Для привязки откройте сайт AVORERXML, войдите в свой аккаунт и подтвердите подключение. Ссылка действует 5 минут.",
       [button("Войти в AXML", { url })]);
+    if (Number.isSafeInteger(sent?.message_id)) loginMessages.set(telegramId, sent.message_id);
+    return sent;
+  }
+  function showWelcome(telegramId) {
+    const linked = store.isTelegramLinked(telegramId);
+    const text = "Привет! Я бот импорта стикеров AVORERXML.\\n\\n" +
+      "Что я умею:\\n" +
+      "• импортировать отдельные статические, анимированные и видео-стикеры;\\n" +
+      "• импортировать целый набор, если Telegram передал данные набора;\\n" +
+      "• сохранять стикеры в вашу личную библиотеку AVORERXML;\\n" +
+      "• помогать переносить их в личные и групповые чаты AXML.\\n\\n" +
+      "Как пользоваться: привяжите аккаунт AXML, затем отправьте мне стикер и выберите вариант импорта. " +
+      "Для целого набора у стикера должна быть информация о наборе.\\n\\n" +
+      (linked ? "✅ Авторизация выполнена. Можете отправить стикер для импорта." : "Сначала привяжите аккаунт AVORERXML кнопкой ниже.");
+    return say(telegramId, text, linked ? undefined : [button("Войти в AXML", { callback_data: "axml_login" })]);
   }
   function pump() {
     while (!stopped() && active < 2) {
@@ -108,8 +127,12 @@ function createTelegramStickers(store, { token = process.env.XM_TELEGRAM_BOT_TOK
       const choice = /^axml:(one|set):([A-Za-z0-9_-]{16})$/.exec(callback.data || "");
       if (!choice) return;
       let notice = "Импорт поставлен в очередь.";
-      try { store.enqueue(telegramId, choice[2], choice[1]); pump(); }
+      let queued = false;
+      try { store.enqueue(telegramId, choice[2], choice[1]); queued = true; pump(); }
       catch (error) { notice = error instanceof StickerError ? error.message : "Не удалось запустить импорт."; }
+      if (queued && Number.isSafeInteger(callback.message.message_id)) {
+        await editMessage(telegramId, callback.message.message_id, "⏳ " + notice).catch(() => {});
+      }
       await answer(callback.id, notice);
       return;
     }
@@ -124,10 +147,16 @@ function createTelegramStickers(store, { token = process.env.XM_TELEGRAM_BOT_TOK
         await say(telegramId, error.message);
         return;
       }
-      await say(telegramId, "Telegram привязан к AXML. Отправьте стикер, чтобы импортировать его.");
+      const loginMessageId = loginMessages.get(telegramId);
+      if (loginMessageId) {
+        await editMessage(telegramId, loginMessageId, "✅ Авторизация выполнена! Telegram подключён к AVORERXML. Теперь отправьте стикер, чтобы импортировать его.")
+          .catch(() => {});
+        loginMessages.delete(telegramId);
+      } else {
+        await say(telegramId, "✅ Авторизация выполнена! Telegram подключён к AVORERXML. Отправьте стикер, чтобы импортировать его.");
+      }
     } else if (/^\/(?:start|help)(?:@[\w]+)?$/.test(text)) {
-      await say(telegramId, "Отправьте стикер в этот чат. Для первого импорта привяжите аккаунт AXML.",
-        [button("Войти в AXML", { callback_data: "axml_login" })]);
+      await showWelcome(telegramId);
     } else if (msg.sticker) {
       let offer;
       try { offer = store.offer(telegramId, msg.sticker); }
@@ -137,8 +166,7 @@ function createTelegramStickers(store, { token = process.env.XM_TELEGRAM_BOT_TOK
         return;
       }
       if (!offer) {
-        await say(telegramId, "Привяжите аккаунт AXML и отправьте стикер повторно.",
-          [button("Войти в AXML", { callback_data: "axml_login" })]);
+        await say(telegramId, "Для импорта сначала привяжите аккаунт AVORERXML. Нажмите /start, чтобы увидеть приветствие и кнопку авторизации.");
         return;
       }
       const buttons = [button("Один стикер", { callback_data: "axml:one:" + offer.id })];

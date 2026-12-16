@@ -125,6 +125,10 @@ test("бот привязывает только исходный Telegram и и
     tg.add({ message: privateMessage(TELEGRAM, { sticker: STATIC }) });
     const choices = await eventually(() => tg.messages.filter(m =>
       m.reply_markup?.inline_keyboard?.[0]?.some(b => b.callback_data?.startsWith("axml:" + mode + ":")))[0]);
+    if (mode === "set") {
+      assert.match(choices.text, /Этот стикер уже есть в библиотеке/);
+      assert.equal(choices.reply_markup.inline_keyboard[0].length, 1);
+    }
     callback(choices.reply_markup.inline_keyboard[0].find(b => b.callback_data.startsWith("axml:" + mode + ":")).callback_data,
       tg.messages.indexOf(choices) + 1);
     const queuedEdit = await eventually(() => tg.edits.find(m => m.text === "⏳ Импорт поставлен в очередь."));

@@ -36,7 +36,7 @@ function fakeTelegram() {
       if (method === "getMe") return response({ username: "test_stickers_bot" });
       if (method === "answerCallbackQuery") return response(true);
       if (method === "sendMessage") { messages.push(body); return response({ message_id: messages.length }); }
-      if (method === "editMessageText") { edits.push(body); return response(true); }
+      if (method === "editMessageText" || method === "editMessageReplyMarkup") { edits.push({ method, ...body }); return response(true); }
       if (method === "getStickerSet") return response({ name: "TestPack", title: "Тестовый набор", stickers: [STATIC, ANIMATED] });
       if (method === "getFile") return response({ file_path: body.file_id === "static" ? "stickers/static.png" : "stickers/moving.tgs" });
       throw new Error("Неожиданный метод " + method);

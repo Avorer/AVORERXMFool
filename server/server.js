@@ -774,6 +774,14 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       if (!Number.isSafeInteger(data.setId) || data.setId < 1) throw new Fail("Набор не найден.");
       return stickers.removeSet(me.id, data.setId);
     },
+    stickerPack(ws, me, data) {
+      if (!Number.isSafeInteger(data.stickerId) || data.stickerId < 1) throw new Fail("Стикер недоступен.", "sticker_not_found");
+      return stickers.packFor(me.id, data.stickerId);
+    },
+    stickerSetAdd(ws, me, data) {
+      if (!Number.isSafeInteger(data.setId) || data.setId < 1) throw new Fail("Набор не найден.");
+      return stickers.addSet(me.id, data.setId);
+    },
     pushConfig() {
       return {
         enabled: pushService.enabled,

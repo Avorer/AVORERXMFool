@@ -407,7 +407,9 @@ test("набор из чата: окно набора, добавление, п�
   assert.deepEqual(pack.set, { id: set, title: "Коты", count: 3 });
   assert.equal(pack.installed, false);
   assert.deepEqual(pack.items.map(item => item.id), ids);
-  assert.equal((await bob.req("stickerPack", { stickerId: lone })).set, null);                   // отдельный стикер без набора
+  const loneInfo = await bob.req("stickerPack", { stickerId: lone });
+  assert.equal(loneInfo.set, null);                                                              // отдельный стикер без набора
+  assert.deepEqual(loneInfo.single, { id: lone, installed: false });
   assert.equal((await carol.req("stickerPack", { stickerId: ids[0] })).code, "sticker_not_found");
   assert.equal((await bob.req("stickerPack", { stickerId: "1" })).ok, false);
   // чужой набор можно смотреть целиком, пока в чате есть его стикер, но не чужую библиотеку
@@ -430,4 +432,44 @@ test("набор из чата: окно набора, добавление, п�
   assert.equal((await bob.req("stickerSetRemove", { setId: set })).items.length, 0);
   assert.equal((await alice.req("stickerPack", { stickerId: ids[1] })).installed, true);
   assert.equal((await bob.req("stickerPack", { stickerId: ids[1] })).installed, false);
+});
+
+test("отдельные стикеры: добавление и удаление по одному", async t => {
+  const db = openDb(":memory:");
+  const mediaDir = await fs.mkdtemp(path.join(os.tmpdir(), "axml-stickers-single-"));
+  for (const login of ["alice", "bob", "carol"])
+    db.prepare("INSERT INTO users (login,password,created_at) VALUES (?,?,?)").run(login, await hashPassword("password-" + login), Date.now());
+  const app = createServer({ db, mediaDir, allowedOrigins: [ORIGIN] });
+  t.after(async () => { await app.close(); db.close(); await fs.rm(mediaDir, { recursive: true, force: true }); });
+  await new Promise(done => app.server.listen(0, "127.0.0.1", done));
+  const url = "ws://127.0.0.1:" + app.server.address().port + "/ws";
+  const [alice, bob, carol] = [await client(url, "alice"), await client(url, "bob"), await client(url, "carol")];
+  const uid = login => Number(db.prepare("SELECT id FROM users WHERE login=?").get(login).id);
+  await fs.mkdir(path.join(mediaDir, "stickers"), { recursive: true });
+  const key = "7".repeat(64) + ".png";
+  await fs.writeFile(path.join(mediaDir, "stickers", key), PNG);
+  const sticker = Number(db.prepare("INSERT INTO stickers (telegram_file_id,storage_key,format,emoji,width,height) VALUES ('solo',?,'png','😺',1,1)").run(key).lastInsertRowid);
+  const mine = Number(db.prepare("INSERT INTO sticker_sets (source_key,title,sticker_type) VALUES (?,'Отдельные стикеры','regular')").run("single:" + uid("alice")).lastInsertRowid);
+  db.prepare("INSERT INTO sticker_set_items (set_id,sticker_id) VALUES (?,?)").run(mine, sticker);
+  db.prepare("INSERT INTO user_sticker_sets (user_id,set_id,added_at,position) VALUES (?,?,1,1)").run(uid("alice"), mine);
+  const chat = (await alice.req("openDm", { login: "bob" })).chat;
+  assert.deepEqual((await alice.req("stickerPack", { stickerId: sticker })).single, { id: sticker, installed: true });
+  assert.equal((await alice.req("send", { chatId: chat.id, stickerId: sticker })).ok, true);
+
+  assert.equal((await bob.req("stickerSingleAdd", { stickerId: sticker })).items.length, 1);      // bob видит стикер в чате
+  assert.equal((await carol.req("stickerSingleAdd", { stickerId: sticker })).code, "sticker_not_found");
+  assert.equal((await bob.req("stickerSingleAdd", { stickerId: "1" })).ok, false);
+  assert.deepEqual((await bob.req("stickerPack", { stickerId: sticker })).single, { id: sticker, installed: true });
+  const sets = (await bob.req("stickerSets")).items;
+  assert.deepEqual(sets.map(set => [set.title, set.count]), [["Отдельные стикеры", 1]]);
+  assert.equal((await bob.req("stickerSingleAdd", { stickerId: sticker })).items.length, 1);      // повтор ничего не дублирует
+  assert.equal((await bob.req("send", { chatId: chat.id, stickerId: sticker })).ok, true);         // теперь доступен для отправки
+
+  assert.equal((await bob.req("stickerSingleRemove", { stickerId: sticker })).items.length, 0);
+  assert.equal((await bob.req("stickerSingleRemove", { stickerId: sticker })).code, "sticker_not_found");
+  assert.deepEqual((await bob.req("stickerPack", { stickerId: sticker })).single, { id: sticker, installed: false });
+  assert.deepEqual((await alice.req("stickerPack", { stickerId: sticker })).single, { id: sticker, installed: true });  // у alice остался
+  // последний владелец убирает стикер, но он ещё есть в сообщениях: файл остаётся
+  assert.equal((await alice.req("stickerSingleRemove", { stickerId: sticker })).items.length, 0);
+  assert.ok((await fs.stat(path.join(mediaDir, "stickers", key))).isFile());
 });

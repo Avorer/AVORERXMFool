@@ -445,7 +445,12 @@ function createStickerStore({ db, mediaDir, allowedOrigins, resolveSession }) {
     const set = sql(`SELECT s.id,s.title,(u.user_id IS NOT NULL) AS installed FROM sticker_set_items i
       JOIN sticker_sets s ON s.id=i.set_id LEFT JOIN user_sticker_sets u ON u.set_id=s.id AND u.user_id=?
       WHERE i.sticker_id=? AND s.source_key NOT LIKE 'single:%' ORDER BY installed DESC,s.id LIMIT 1`).get(userId, stickerId);
-    if (!set) return { set: null };
+    if (!set) {
+      // стикер без набора: его можно добавить в «Отдельные стикеры» (или убрать оттуда)
+      const mine = sql(`SELECT 1 FROM sticker_set_items i JOIN sticker_sets s ON s.id=i.set_id
+        JOIN user_sticker_sets u ON u.set_id=s.id AND u.user_id=? WHERE i.sticker_id=? AND s.source_key=?`).get(userId, stickerId, "single:" + userId);
+      return { set: null, single: { id: stickerId, installed: !!mine } };
+    }
     const items = sql(`SELECT s.id,s.emoji,s.format,s.width,s.height FROM sticker_set_items i
       JOIN stickers s ON s.id=i.sticker_id WHERE i.set_id=? ORDER BY i.id`).all(set.id).map(row => ({ ...row }));
     return { set: { id: set.id, title: set.title, count: items.length }, installed: !!set.installed, items };
@@ -465,6 +470,49 @@ function createStickerStore({ db, mediaDir, allowedOrigins, resolveSession }) {
       if (sql("SELECT 1 FROM stickers WHERE storage_key=?").get(key)) continue;
       try { unlinkSync(path.join(root, key)); } catch {}
     }
+    return manageSets(userId);
+  }
+  // удаляет стикеры, которых нет ни в одном наборе и ни в одном сообщении; файлы удаляются после транзакции
+  function dropOrphans(cleanupKeys) {
+    const orphaned = sql(`SELECT id,storage_key FROM stickers s
+      WHERE NOT EXISTS (SELECT 1 FROM sticker_set_items i WHERE i.sticker_id=s.id)
+        AND NOT EXISTS (SELECT 1 FROM message_stickers m WHERE m.sticker_id=s.id)`).all();
+    for (const item of orphaned) { cleanupKeys.add(item.storage_key); sql("DELETE FROM stickers WHERE id=?").run(item.id); }
+  }
+  function unlinkKeys(keys) {
+    for (const key of keys) {
+      if (sql("SELECT 1 FROM stickers WHERE storage_key=?").get(key)) continue;
+      try { unlinkSync(path.join(root, key)); } catch {}
+    }
+  }
+  function canSee(userId, stickerId) {
+    return !!(sql(libraryAccess).get(stickerId, userId) || sql(messageAccess).get(stickerId, userId));
+  }
+  // «Отдельные стикеры» — личный набор из стикеров, добавленных по одному (как при импорте из Telegram)
+  function addSingle(userId, stickerId) {
+    transaction(() => {
+      if (!canSee(userId, stickerId)) throw new StickerError("Стикер недоступен.", "sticker_not_found");
+      const set = sql(`INSERT INTO sticker_sets (source_key,title,sticker_type) VALUES (?,?,'regular')
+        ON CONFLICT(source_key) DO UPDATE SET title=excluded.title RETURNING id`).get("single:" + userId, "Отдельные стикеры");
+      sql("INSERT OR IGNORE INTO sticker_set_items (set_id,sticker_id) VALUES (?,?)").run(set.id, stickerId);
+      sql(`INSERT OR IGNORE INTO user_sticker_sets (user_id,set_id,added_at,position) VALUES (?,?,?,
+        (SELECT COALESCE(MAX(position),0)+1 FROM user_sticker_sets WHERE user_id=?))`).run(userId, set.id, Date.now(), userId);
+    });
+    return manageSets(userId);
+  }
+  function removeSingle(userId, stickerId) {
+    const keys = new Set();
+    transaction(() => {
+      const set = sql("SELECT id FROM sticker_sets WHERE source_key=?").get("single:" + userId);
+      if (!set || !sql("DELETE FROM sticker_set_items WHERE set_id=? AND sticker_id=?").run(set.id, stickerId).changes)
+        throw new StickerError("Стикер не найден.", "sticker_not_found");
+      if (!sql("SELECT 1 FROM sticker_set_items WHERE set_id=?").get(set.id)) {
+        sql("DELETE FROM user_sticker_sets WHERE user_id=? AND set_id=?").run(userId, set.id);
+        sql("DELETE FROM sticker_sets WHERE id=?").run(set.id);
+      }
+      dropOrphans(keys);
+    });
+    unlinkKeys(keys);
     return manageSets(userId);
   }
   function listItems(userId, setId, after) {
@@ -517,7 +565,7 @@ function createStickerStore({ db, mediaDir, allowedOrigins, resolveSession }) {
     beginLink, authorizeLink, completeLink, revoke, offer, enqueue, claim, importJob, fail, prune, recover,
     linked: userId => !!sql("SELECT 1 FROM telegram_bot_links WHERE user_id=?").get(userId),
     isTelegramLinked: telegramId => !!sql("SELECT 1 FROM telegram_bot_links WHERE telegram_id=?").get(String(telegramId)),
-    listSets, listItems, manageSets, recent, moveSet, removeSet, packFor, addSet, forMessage, attach, forward, handleMedia,
+    listSets, listItems, manageSets, recent, moveSet, removeSet, packFor, addSet, addSingle, removeSingle, forMessage, attach, forward, handleMedia,
     canSend: (userId, id) => !!sql(libraryAccess).get(id, userId)
   };
 }

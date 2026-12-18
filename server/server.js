@@ -10,6 +10,7 @@ const {
 } = require("./db");
 const { sendEmail: sendEmailViaResend } = require("./email");
 const { createPushService } = require("./push");
+const { createNotifySettings, previewOf } = require("./notify-settings");
 const { createMediaHandler } = require("./media");
 const { createMessageMediaHandler, backfillImageSizes } = require("./message-media");
 const { createAiBridgeHandler } = require("./ai-bridge");
@@ -44,6 +45,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
   ensureSystemChats(db);
   const sql = text => db.prepare(text);
   const pushService = createPushService(db, pushOptions);
+  const notifySettings = createNotifySettings(db);
   const sha = value => crypto.createHash("sha256").update(value).digest("hex");
   const dummyHash = hashPassword(crypto.randomBytes(16).toString("hex")); // чтобы по времени ответа нельзя было угадать логин
   const fails = new Map();
@@ -393,10 +395,20 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     }
     return out;
   }
-  function notifyUnlessViewing(userIds, payload) {
+  // Пуш о новом сообщении: не тому, кто смотрит чат, и только если получатель не отключил этот чат или категорию.
+  // Имя и текст попадают в пуш, лишь когда получатель включил их в настройках (по умолчанию — только имя, без текста).
+  function notifyUnlessViewing(userIds, payload, context = {}) {
     const viewing = viewingUserIds(Number(payload.chatId));
     const rest = viewing.size ? userIds.filter(id => !viewing.has(id)) : userIds;
-    if (rest.length) pushService.notify(rest, payload);
+    if (!rest.length) return;
+    pushService.notify(rest, userId => {
+      const settings = notifySettings.allow(userId, Number(payload.chatId), context.chatType);
+      if (!settings) return null;
+      const body = { ...payload, senderName: settings.showName ? payload.senderName : "" };
+      if (settings.showName && context.chatName) body.chatName = String(context.chatName).slice(0, 80);
+      if (settings.showText && context.preview) body.text = context.preview;
+      return body;
+    });
   }
 
   const onlineIds = () => new Set([...wss.clients].map(ws => sessionUser(ws)?.id).filter(Boolean));
@@ -516,6 +528,17 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
     const chat = myChat(me, chatId);
     if (chat.type !== "group" || chat.systemKind) throw new Fail("Это не группа.");
     return { ...chat, role: groupRole(chat.id, me.id) };
+  }
+
+  function notifyState(me) {
+    const exceptions = [];
+    for (const item of notifySettings.exceptions(me.id)) {
+      const chat = sql("SELECT id, type, name FROM chats WHERE id = ?").get(item.chatId);
+      if (!chat) continue;
+      const info = describe(me, chat);
+      exceptions.push({ chatId: chat.id, type: chat.type, name: info.name, avatarUrl: info.avatarUrl || null, mode: item.mode });
+    }
+    return { settings: notifySettings.get(me.id), exceptions };
   }
 
   function describe(me, chat) {
@@ -654,7 +677,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       }
       notifyUnlessViewing([userId], {
         type: "message", chatId, senderName: "axmlai"
-      });
+      }, { chatType: chat.type, chatName: "", preview: previewOf(message) });
     }
   });
 
@@ -850,6 +873,23 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       } catch (error) {
         throw new Fail(error.message);
       }
+    },
+
+    // Настройки уведомлений аккаунта и исключения по чатам (для окна «Уведомления и звуки»)
+    notifySettings(ws, me) { return notifyState(me); },
+
+    notifySettingsSet(ws, me, data) {
+      notifySettings.set(me.id, data);
+      return notifyState(me);
+    },
+
+    // mode: "on" | "off" | null (убрать исключение). Только личные чаты и группы, в которых состоит пользователь.
+    notifyException(ws, me, data) {
+      const chat = myChat(me, data.chatId);
+      if (!chat || chat.systemKind || (chat.type !== "dm" && chat.type !== "group")) throw new Fail("Для этого чата уведомления не настраиваются.");
+      if (data.mode !== null && data.mode !== "on" && data.mode !== "off") throw new Fail("Некорректный режим уведомлений.");
+      notifySettings.setException(me.id, chat.id, data.mode);
+      return notifyState(me);
     },
 
     pushUnsubscribe(ws, me, data) {
@@ -1435,7 +1475,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
           type: "message",
           chatId: chat.id,
           senderName: me.login
-        });
+        }, { chatType: chat.type, chatName: chat.type === "group" ? chat.name : "", preview: previewOf(messages[0]) });
       }
 
       return { message: messages[0], messages };
@@ -1520,7 +1560,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       if (recipients.length) {
         notifyUnlessViewing(recipients, {
           type: "message", chatId: target.id, senderName: me.login
-        });
+        }, { chatType: target.type, chatName: target.type === "group" ? target.name : "", preview: previewOf(created[0]) });
       }
       return { messages: created };
     },

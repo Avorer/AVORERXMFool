@@ -13,13 +13,12 @@ function validEndpoint(value) {
     if (url.protocol !== "https:" || url.username || url.password) return false;
     if (url.port && url.port !== "443") return false;
 
-    return [
-      "fcm.googleapis.com",
-      "push.services.mozilla.com",
-      "updates.push.services.mozilla.com",
-      "web.push.apple.com",
-      "notify.windows.com"
-    ].includes(host);
+    // Edge и Windows отдают адреса вида wns2-par02p.notify.windows.com, Safari — web.push.apple.com
+    // (и подобные поддомены), Firefox — updates.push.services.mozilla.com: проверяем и точное имя, и поддомен.
+    return ["fcm.googleapis.com", "push.services.mozilla.com", "web.push.apple.com", "notify.windows.com"]
+      .some(base => host === base) ||
+      [".push.services.mozilla.com", ".push.apple.com", ".notify.windows.com"]
+        .some(suffix => host.endsWith(suffix) && host.length > suffix.length);
   } catch {
     return false;
   }
@@ -85,7 +84,11 @@ function createPushService(db, {
       ).get(userId).n;
 
       if (count >= MAX_SUBSCRIPTIONS) {
-        throw new Error("Достигнут лимит устройств для уведомлений.");
+        // Старые подписки обычно уже мёртвые (переустановка, очистка данных): вместо отказа вытесняем самые давние.
+        sql(`DELETE FROM push_subscriptions WHERE endpoint IN (
+               SELECT endpoint FROM push_subscriptions WHERE user_id = ?
+               ORDER BY updated_at ASC, rowid ASC LIMIT ?)`)
+          .run(userId, count - MAX_SUBSCRIPTIONS + 1);
       }
     }
 
@@ -118,6 +121,9 @@ function createPushService(db, {
     return { unsubscribed: result.changes > 0 };
   }
 
+  // payload — объект или функция (userId) => объект | null (null: этому получателю не отправлять)
+  const SEND_OPTIONS = { TTL: 24 * 60 * 60, urgency: "high", timeout: 15000 };
+
   function notify(userIds, payload) {
     if (!enabled || typeof sender !== "function") return;
 
@@ -136,6 +142,10 @@ function createPushService(db, {
           continue;
         }
 
+        let body;
+        try { body = typeof payload === "function" ? payload(userId) : payload; } catch { continue; }
+        if (!body) continue;
+
         for (const item of subscriptions) {
           const subscription = {
             endpoint: item.endpoint,
@@ -143,7 +153,7 @@ function createPushService(db, {
           };
 
           Promise.resolve()
-            .then(() => sender(subscription, JSON.stringify(payload)))
+            .then(() => sender(subscription, JSON.stringify(body), SEND_OPTIONS))
             .catch(error => {
               const status = Number(error?.statusCode);
 

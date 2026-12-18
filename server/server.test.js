@@ -497,8 +497,12 @@ test("Push-подписки: владелец, проверка данных, л
       "https://fcm.googleapis.com/fcm/send/device-10"
     )
   });
-  assert.strictEqual(overLimit.ok, false);
-  assert.match(overLimit.error, /лимит/i);
+  // сверх лимита подписка принимается, а самая давняя вытесняется: мёртвые устройства не должны блокировать новые
+  assert.ok(overLimit.ok, overLimit.error);
+  const owned = db.prepare("SELECT endpoint FROM push_subscriptions WHERE user_id = (SELECT id FROM users WHERE login = 'bob')").all().map(r => r.endpoint);
+  assert.strictEqual(owned.length, 10);
+  assert.ok(!owned.includes("https://fcm.googleapis.com/fcm/send/device-0"));
+  assert.ok(owned.includes("https://fcm.googleapis.com/fcm/send/device-10"));
 
   const wrongOwner = await alice.req("pushUnsubscribe", {
     endpoint: firstEndpoint
@@ -512,7 +516,7 @@ test("Push-подписки: владелец, проверка данных, л
   );
 
   const removed = await bob.req("pushUnsubscribe", {
-    endpoint: firstEndpoint
+    endpoint: "https://fcm.googleapis.com/fcm/send/device-10"   // device-0 к этому моменту вытеснен лимитом
   });
   assert.ok(removed.ok, removed.error);
   assert.strictEqual(removed.unsubscribed, true);
@@ -2071,4 +2075,98 @@ test("реакции: одна на человека, замена, снятие
   assert.ok(Number.isFinite(loaded.reactions[0].users[0].at));
 
   assert.ok((await a.req("deleteMessage", { chatId: group.chat.id, messageId: id })).ok);
+});
+
+test("Push: адреса Edge (WNS) и Safari принимаются, подделки нет", () => {
+  const { validEndpoint } = require("./push");
+  assert.ok(validEndpoint("https://wns2-par02p.notify.windows.com/w/?token=BQYAAA"));
+  assert.ok(validEndpoint("https://web.push.apple.com/QAbc"));
+  assert.ok(validEndpoint("https://updates.push.services.mozilla.com/wpush/v2/abc"));
+  assert.ok(validEndpoint("https://fcm.googleapis.com/fcm/send/abc"));
+  assert.ok(!validEndpoint("https://notify.windows.com.evil.example/w"));
+  assert.ok(!validEndpoint("https://evilnotify.windows.com/w"));
+  assert.ok(!validEndpoint("https://evil.example/push.apple.com"));
+  assert.ok(!validEndpoint("http://wns2-par02p.notify.windows.com/w"));
+});
+
+test("настройки уведомлений: по умолчанию, категории, исключения, имя и текст в пуше", async t => {
+  const deliveries = [];
+  const { url } = await setup(t, null, {
+    publicKey: testVapidKeys.publicKey,
+    privateKey: testVapidKeys.privateKey,
+    sendPush: async (subscription, payload, options) => { deliveries.push({ ...JSON.parse(payload), options }); }
+  });
+  const alice = await signIn(url, "alice");
+  const bob = await signIn(url, "bob");
+  assert.ok((await bob.req("pushSubscribe", { subscription: { endpoint: "https://wns2-par02p.notify.windows.com/w/bob", keys: testPushKeys } })).ok);
+  const dm = await alice.req("openDm", { login: "bob" });
+  const group = await alice.req("createGroup", { name: "Группа" });
+  await alice.req("invite", { chatId: group.chat.id, login: "bob" });
+
+  // по умолчанию: всё включено, имя видно, текста нет
+  const initial = await bob.req("notifySettings");
+  assert.deepStrictEqual(initial.settings, { enabled: true, dm: true, groups: true, showName: true, showText: false });
+  assert.deepStrictEqual(initial.exceptions, []);
+  await alice.req("send", { chatId: dm.chat.id, text: "секретный текст" });
+  await pause();
+  assert.strictEqual(deliveries.length, 1);
+  assert.strictEqual(deliveries[0].senderName, "alice");
+  assert.ok(!deliveries[0].text, "по умолчанию текста в пуше нет");
+  assert.strictEqual(deliveries[0].options.urgency, "high");
+  assert.ok(deliveries[0].options.TTL > 0);
+
+  // «Текст» включён: предпросмотр приходит; в группе есть и название чата
+  assert.ok((await bob.req("notifySettingsSet", { showText: true })).ok);
+  await alice.req("send", { chatId: group.chat.id, text: "привет группе" });
+  await pause();
+  assert.strictEqual(deliveries[1].text, "привет группе");
+  assert.strictEqual(deliveries[1].chatName, "Группа");
+
+  // «Имя» выключено: ни отправителя, ни названия
+  await bob.req("notifySettingsSet", { showName: false });
+  await alice.req("send", { chatId: group.chat.id, text: "без имени" });
+  await pause();
+  assert.strictEqual(deliveries[2].senderName, "");
+  assert.ok(!deliveries[2].chatName);
+
+  // категория «Личные чаты» выключена: пуша из диалога нет, из группы есть
+  await bob.req("notifySettingsSet", { showName: true, dm: false });
+  await alice.req("send", { chatId: dm.chat.id, text: "тихо" });
+  await alice.req("send", { chatId: group.chat.id, text: "громко" });
+  await pause();
+  assert.strictEqual(deliveries.length, 4);
+  assert.strictEqual(deliveries[3].text, "громко");
+
+  // исключение «включить» для диалога при выключенной категории
+  const withException = await bob.req("notifyException", { chatId: dm.chat.id, mode: "on" });
+  assert.ok(withException.ok, withException.error);
+  assert.deepStrictEqual(withException.exceptions.map(e => [e.chatId, e.type, e.name, e.mode]), [[dm.chat.id, "dm", "alice", "on"]]);
+  await alice.req("send", { chatId: dm.chat.id, text: "исключение" });
+  await pause();
+  assert.strictEqual(deliveries.length, 5);
+
+  // исключение «выключить» для группы при включённой категории
+  await bob.req("notifyException", { chatId: group.chat.id, mode: "off" });
+  await alice.req("send", { chatId: group.chat.id, text: "молчу" });
+  await pause();
+  assert.strictEqual(deliveries.length, 5);
+
+  // общий выключатель глушит всё, исключения остаются сохранёнными
+  await bob.req("notifySettingsSet", { enabled: false });
+  await alice.req("send", { chatId: dm.chat.id, text: "ничего" });
+  await pause();
+  assert.strictEqual(deliveries.length, 5);
+  assert.strictEqual((await bob.req("notifySettings")).exceptions.length, 2);
+
+  // исключение можно убрать; чужой чат и неверный режим отклоняются
+  await bob.req("notifySettingsSet", { enabled: true });
+  const removed = await bob.req("notifyException", { chatId: dm.chat.id, mode: null });
+  assert.deepStrictEqual(removed.exceptions.map(e => e.chatId), [group.chat.id]);
+  assert.strictEqual((await bob.req("notifyException", { chatId: dm.chat.id, mode: "maybe" })).ok, false);
+  const carol = await signIn(url, "carol");
+  assert.strictEqual((await carol.req("notifyException", { chatId: dm.chat.id, mode: "off" })).ok, false);
+  // не-булевы значения игнорируются
+  const ignored = await bob.req("notifySettingsSet", { dm: "нет", groups: 0 });
+  assert.strictEqual(ignored.settings.dm, false);
+  assert.strictEqual(ignored.settings.groups, true);
 });

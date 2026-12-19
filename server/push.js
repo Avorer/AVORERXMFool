@@ -77,9 +77,9 @@ function createPushService(db, {
         data: message.data,
         android: {
           priority: "high",
+          ttl: "86400s",
           notification: { channelId: "default", sound: "default" }
-        },
-        ttl: 24 * 60 * 60 * 1000
+        }
       });
       fcmEnabled = true;
     } catch (error) {

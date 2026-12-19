@@ -522,6 +522,54 @@ test("Push-подписки: владелец, проверка данных, л
   assert.strictEqual(removed.unsubscribed, true);
 });
 
+test("FCM-токены регистрируются на аккаунте и получают push без текста по умолчанию", async t => {
+  const deliveries = [];
+  const { url, db } = await setup(t, null, {
+    fcmSend: async (token, message) => deliveries.push({ token, message })
+  });
+  const alice = await signIn(url, "alice");
+  const bob = await signIn(url, "bob");
+  const token = "fcm_registration_token_12345678901234567890";
+
+  const anonymous = await client(url);
+  assert.strictEqual((await anonymous.req("fcmSubscribe", { token })).code, "auth");
+
+  const subscribed = await bob.req("fcmSubscribe", { token, platform: "android" });
+  assert.ok(subscribed.ok, subscribed.error);
+  assert.strictEqual(subscribed.subscribed, true);
+  assert.strictEqual(
+    db.prepare("SELECT COUNT(*) AS n FROM fcm_tokens WHERE user_id = (SELECT id FROM users WHERE login = 'bob')").get().n,
+    1
+  );
+
+  const invalid = await bob.req("fcmSubscribe", { token: "bad token with spaces" });
+  assert.strictEqual(invalid.ok, false);
+
+  const dm = await alice.req("openDm", { login: "bob" });
+  const sent = await alice.req("send", {
+    chatId: dm.chat.id,
+    text: "СЕКРЕТНЫЙ ТЕКСТ СООБЩЕНИЯ"
+  });
+  assert.ok(sent.ok, sent.error);
+  await pause();
+
+  assert.strictEqual(deliveries.length, 1);
+  assert.strictEqual(deliveries[0].token, token);
+  assert.deepStrictEqual(deliveries[0].message.notification, {
+    title: "alice",
+    body: "Новое сообщение"
+  });
+  assert.strictEqual(deliveries[0].message.data.chatId, String(dm.chat.id));
+  assert.ok(!JSON.stringify(deliveries).includes("СЕКРЕТНЫЙ ТЕКСТ"));
+
+  const wrongOwner = await alice.req("fcmUnsubscribe", { token });
+  assert.ok(wrongOwner.ok, wrongOwner.error);
+  assert.strictEqual(wrongOwner.unsubscribed, false);
+  const removed = await bob.req("fcmUnsubscribe", { token });
+  assert.ok(removed.ok, removed.error);
+  assert.strictEqual(removed.unsubscribed, true);
+});
+
 test("Push отправляется только получателю и не содержит текст сообщения", async t => {
   const deliveries = [];
   const { url } = await setup(t, null, {

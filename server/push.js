@@ -78,7 +78,10 @@ function createPushService(db, {
         android: {
           priority: "high",
           ttl: 86400000,
-          notification: { channelId: "avorerxml_messages", sound: "default" }
+          // «без звука» выбирает само устройство (тумблер «Звук» в приложении): тихий канал создаёт приложение
+          notification: message.silent
+            ? { channelId: "avorerxml_messages_silent" }
+            : { channelId: "avorerxml_messages", sound: "default" }
         }
       });
       fcmEnabled = true;
@@ -155,6 +158,7 @@ function createPushService(db, {
   function subscribeFcm(userId, data) {
     const token = data?.token;
     const platform = data?.platform === "ios" ? "ios" : "android";
+    const silent = data?.silent === true ? 1 : 0;
     if (typeof token !== "string" || token.length < 20 || token.length > 4096 ||
         /\s|[\u0000-\u001f]/.test(token)) {
       throw new Error("Некорректный FCM-токен.");
@@ -172,13 +176,14 @@ function createPushService(db, {
     }
 
     const now = Date.now();
-    sql(`INSERT INTO fcm_tokens (token, user_id, platform, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?)
+    sql(`INSERT INTO fcm_tokens (token, user_id, platform, silent, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(token) DO UPDATE SET
         user_id = excluded.user_id,
         platform = excluded.platform,
+        silent = excluded.silent,
         updated_at = excluded.updated_at`)
-      .run(token, userId, platform, now, now);
+      .run(token, userId, platform, silent, now, now);
     return { subscribed: true };
   }
 
@@ -209,7 +214,7 @@ function createPushService(db, {
             ).all(userId);
           }
           if (fcmEnabled && typeof fcmSender === "function") {
-            tokens = sql("SELECT token FROM fcm_tokens WHERE user_id = ?").all(userId);
+            tokens = sql("SELECT token, silent FROM fcm_tokens WHERE user_id = ?").all(userId);
           }
         } catch {
           console.warn("Push: не удалось получить список подписок пользователя.");
@@ -253,7 +258,8 @@ function createPushService(db, {
           Promise.resolve()
             .then(() => fcmSender(item.token, {
               notification: { title, body: notificationBody },
-              data
+              data,
+              silent: !!item.silent
             }))
             .catch(error => {
               const code = String(error?.code || "");

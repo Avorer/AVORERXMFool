@@ -369,6 +369,9 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
     db.exec("ALTER TABLE messages ADD COLUMN forwarded_from_chat_name TEXT");
   }
 
+  if (!db.prepare("PRAGMA table_info(fcm_tokens)").all().some(column => column.name === "silent")) {
+    db.exec("ALTER TABLE fcm_tokens ADD COLUMN silent INTEGER NOT NULL DEFAULT 0");
+  }
   const userColumns = db.prepare("PRAGMA table_info(users)").all();
   if (!userColumns.some(column => column.name === "account_type")) {
     db.exec("ALTER TABLE users ADD COLUMN account_type TEXT NOT NULL DEFAULT 'user'");

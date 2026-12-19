@@ -78,7 +78,7 @@ function createPushService(db, {
         android: {
           priority: "high",
           ttl: "86400s",
-          notification: { channelId: "default", sound: "default" }
+          notification: { channelId: "avorerxml_messages", sound: "default" }
         }
       });
       fcmEnabled = true;

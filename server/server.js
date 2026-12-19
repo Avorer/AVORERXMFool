@@ -875,6 +875,22 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       }
     },
 
+    fcmSubscribe(ws, me, data) {
+      try {
+        return pushService.subscribeFcm(me.id, data);
+      } catch (error) {
+        throw new Fail(error.message);
+      }
+    },
+
+    fcmUnsubscribe(ws, me, data) {
+      try {
+        return pushService.unsubscribeFcm(me.id, data);
+      } catch (error) {
+        throw new Fail(error.message);
+      }
+    },
+
     // Настройки уведомлений аккаунта и исключения по чатам (для окна «Уведомления и звуки»)
     notifySettings(ws, me) { return notifyState(me); },
 

@@ -26,7 +26,7 @@ jobs:
           cache-dependency-path: server/package-lock.json
       - name: Установить зависимости
         working-directory: server
-        run: npm ci
+        run: npm install
       - name: Запустить тесты
         working-directory: server
         run: npm test

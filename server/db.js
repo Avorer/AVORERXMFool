@@ -232,6 +232,17 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
     CREATE INDEX IF NOT EXISTS push_subscriptions_user
       ON push_subscriptions (user_id);
 
+    CREATE TABLE IF NOT EXISTS fcm_tokens (
+      token TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      platform TEXT NOT NULL DEFAULT 'android' CHECK (platform IN ('android', 'ios')),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS fcm_tokens_user
+      ON fcm_tokens (user_id);
+
     CREATE TABLE IF NOT EXISTS notify_settings (
       user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
       enabled INTEGER NOT NULL DEFAULT 1,

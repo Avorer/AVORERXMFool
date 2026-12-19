@@ -77,7 +77,7 @@ function createPushService(db, {
         data: message.data,
         android: {
           priority: "high",
-          ttl: "86400s",
+          ttl: 86400000,
           notification: { channelId: "avorerxml_messages", sound: "default" }
         }
       });
@@ -244,7 +244,7 @@ function createPushService(db, {
         }
 
         for (const item of tokens) {
-          const title = String(body.senderName || body.chatName || "AVORERXML").slice(0, 80);
+          const title = String(body.senderName || body.chatName || "AXML").slice(0, 80);
           const notificationBody = String(body.text || "Новое сообщение").slice(0, 160);
           const data = {};
           for (const key of ["chatId", "messageId", "senderName", "chatName", "text"]) {

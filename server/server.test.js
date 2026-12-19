@@ -561,6 +561,20 @@ test("FCM-токены регистрируются на аккаунте и п�
   });
   assert.strictEqual(deliveries[0].message.data.chatId, String(dm.chat.id));
   assert.ok(!JSON.stringify(deliveries).includes("СЕКРЕТНЫЙ ТЕКСТ"));
+  assert.strictEqual(deliveries[0].message.silent, false);
+
+  // тумблер «Звук» на телефоне: токен помечается «без звука», и сервер выбирает тихий канал
+  const muted = await bob.req("fcmSubscribe", { token, platform: "android", silent: true });
+  assert.ok(muted.ok, muted.error);
+  await alice.req("send", { chatId: dm.chat.id, text: "ещё одно" });
+  await pause();
+  assert.strictEqual(deliveries.length, 2);
+  assert.strictEqual(deliveries[1].message.silent, true);
+  const unmuted = await bob.req("fcmSubscribe", { token, platform: "android" });
+  assert.ok(unmuted.ok, unmuted.error);
+  await alice.req("send", { chatId: dm.chat.id, text: "и ещё" });
+  await pause();
+  assert.strictEqual(deliveries[2].message.silent, false);
 
   const wrongOwner = await alice.req("fcmUnsubscribe", { token });
   assert.ok(wrongOwner.ok, wrongOwner.error);

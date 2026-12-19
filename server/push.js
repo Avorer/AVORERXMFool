@@ -156,7 +156,7 @@ function createPushService(db, {
     const token = data?.token;
     const platform = data?.platform === "ios" ? "ios" : "android";
     if (typeof token !== "string" || token.length < 20 || token.length > 4096 ||
-        /\\s|[\\u0000-\\u001f]/.test(token)) {
+        /\s|[\u0000-\u001f]/.test(token)) {
       throw new Error("Некорректный FCM-токен.");
     }
 

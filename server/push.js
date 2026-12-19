@@ -1,4 +1,6 @@
 const webPush = require("web-push");
+const fs = require("node:fs");
+const admin = require("firebase-admin");
 
 const MAX_SUBSCRIPTIONS = 10;
 const MAX_ENDPOINT_LENGTH = 2048;
@@ -37,7 +39,9 @@ function createPushService(db, {
   publicKey = process.env.VAPID_PUBLIC_KEY || "",
   privateKey = process.env.VAPID_PRIVATE_KEY || "",
   subject = process.env.VAPID_SUBJECT || "mailto:noreply@avorerxml.ru",
-  sendPush = null
+  sendPush = null,
+  fcmSend = null,
+  firebaseServiceAccountPath = process.env.FIREBASE_SERVICE_ACCOUNT_PATH || ""
 } = {}) {
   let sender = sendPush;
   const validSubject = typeof subject === "string" &&
@@ -53,6 +57,33 @@ function createPushService(db, {
       sender = webPush.sendNotification;
     } catch {
       enabled = false;
+    }
+  }
+
+  let fcmSender = fcmSend;
+  let fcmEnabled = typeof fcmSender === "function";
+
+  if (!fcmSender && firebaseServiceAccountPath) {
+    try {
+      const serviceAccount = JSON.parse(fs.readFileSync(firebaseServiceAccountPath, "utf8"));
+      const app = admin.apps.find(item => item.name === "avorerxml-fcm") ||
+        admin.initializeApp({
+          credential: admin.credential.cert(serviceAccount),
+          projectId: serviceAccount.project_id
+        }, "avorerxml-fcm");
+      fcmSender = (token, message) => admin.messaging(app).send({
+        token,
+        notification: message.notification,
+        data: message.data,
+        android: {
+          priority: "high",
+          notification: { channelId: "default", sound: "default" }
+        },
+        ttl: 24 * 60 * 60 * 1000
+      });
+      fcmEnabled = true;
+    } catch (error) {
+      console.warn("FCM: сервисная учётная запись не загружена; мобильные push отключены.");
     }
   }
 
@@ -121,24 +152,67 @@ function createPushService(db, {
     return { unsubscribed: result.changes > 0 };
   }
 
+  function subscribeFcm(userId, data) {
+    const token = data?.token;
+    const platform = data?.platform === "ios" ? "ios" : "android";
+    if (typeof token !== "string" || token.length < 20 || token.length > 4096 ||
+        /\\s|[\\u0000-\\u001f]/.test(token)) {
+      throw new Error("Некорректный FCM-токен.");
+    }
+
+    const existing = sql("SELECT user_id FROM fcm_tokens WHERE token = ?").get(token);
+    if (!existing) {
+      const count = sql("SELECT COUNT(*) AS n FROM fcm_tokens WHERE user_id = ?").get(userId).n;
+      if (count >= MAX_SUBSCRIPTIONS) {
+        sql(`DELETE FROM fcm_tokens WHERE token IN (
+          SELECT token FROM fcm_tokens WHERE user_id = ?
+          ORDER BY updated_at ASC, rowid ASC LIMIT ?)`)
+          .run(userId, count - MAX_SUBSCRIPTIONS + 1);
+      }
+    }
+
+    const now = Date.now();
+    sql(`INSERT INTO fcm_tokens (token, user_id, platform, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(token) DO UPDATE SET
+        user_id = excluded.user_id,
+        platform = excluded.platform,
+        updated_at = excluded.updated_at`)
+      .run(token, userId, platform, now, now);
+    return { subscribed: true };
+  }
+
+  function unsubscribeFcm(userId, data) {
+    const token = data?.token;
+    if (typeof token !== "string" || token.length < 20 || token.length > 4096) {
+      throw new Error("Некорректный FCM-токен.");
+    }
+    const result = sql("DELETE FROM fcm_tokens WHERE token = ? AND user_id = ?").run(token, userId);
+    return { unsubscribed: result.changes > 0 };
+  }
+
   // payload — объект или функция (userId) => объект | null (null: этому получателю не отправлять)
   const SEND_OPTIONS = { TTL: 24 * 60 * 60, urgency: "high", timeout: 15000 };
 
   function notify(userIds, payload) {
-    if (!enabled || typeof sender !== "function") return;
+    if ((!enabled || typeof sender !== "function") && (!fcmEnabled || typeof fcmSender !== "function")) return;
 
     const recipients = [...new Set(userIds)];
 
     queueMicrotask(() => {
       for (const userId of recipients) {
-        let subscriptions;
-
+        let subscriptions = [], tokens = [];
         try {
-          subscriptions = sql(
-            "SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ?"
-          ).all(userId);
+          if (enabled && typeof sender === "function") {
+            subscriptions = sql(
+              "SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ?"
+            ).all(userId);
+          }
+          if (fcmEnabled && typeof fcmSender === "function") {
+            tokens = sql("SELECT token FROM fcm_tokens WHERE user_id = ?").all(userId);
+          }
         } catch {
-          console.warn("Web Push: не удалось получить подписки пользователя.");
+          console.warn("Push: не удалось получить список подписок пользователя.");
           continue;
         }
 
@@ -156,17 +230,42 @@ function createPushService(db, {
             .then(() => sender(subscription, JSON.stringify(body), SEND_OPTIONS))
             .catch(error => {
               const status = Number(error?.statusCode);
-
               if (status === 404 || status === 410) {
                 try {
-                  sql(
-                    "DELETE FROM push_subscriptions WHERE endpoint = ? AND user_id = ?"
-                  ).run(item.endpoint, userId);
+                  sql("DELETE FROM push_subscriptions WHERE endpoint = ? AND user_id = ?")
+                    .run(item.endpoint, userId);
                 } catch {
                   console.warn("Web Push: не удалось удалить устаревшую подписку.");
                 }
               } else {
                 console.warn("Web Push: не удалось отправить уведомление.");
+              }
+            });
+        }
+
+        for (const item of tokens) {
+          const title = String(body.senderName || body.chatName || "AVORERXML").slice(0, 80);
+          const notificationBody = String(body.text || "Новое сообщение").slice(0, 160);
+          const data = {};
+          for (const key of ["chatId", "messageId", "senderName", "chatName", "text"]) {
+            if (body[key] !== undefined && body[key] !== null) data[key] = String(body[key]).slice(0, 2000);
+          }
+          Promise.resolve()
+            .then(() => fcmSender(item.token, {
+              notification: { title, body: notificationBody },
+              data
+            }))
+            .catch(error => {
+              const code = String(error?.code || "");
+              if (code === "messaging/registration-token-not-registered" ||
+                  code === "messaging/invalid-registration-token") {
+                try {
+                  sql("DELETE FROM fcm_tokens WHERE token = ? AND user_id = ?").run(item.token, userId);
+                } catch {
+                  console.warn("FCM: не удалось удалить устаревший токен.");
+                }
+              } else {
+                console.warn("FCM: не удалось отправить уведомление.");
               }
             });
         }
@@ -179,6 +278,9 @@ function createPushService(db, {
     publicKey: enabled ? publicKey : null,
     subscribe,
     unsubscribe,
+    subscribeFcm,
+    unsubscribeFcm,
+    fcmEnabled,
     notify
   };
 }

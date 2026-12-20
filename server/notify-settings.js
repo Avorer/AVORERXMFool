@@ -73,7 +73,7 @@ function previewOf(message) {
   if (text) return Array.from(text).slice(0, PREVIEW_MAX).join("");
   if (message.sticker) return "Стикер";
   const media = Array.isArray(message.attachments) && message.attachments[0];
-  if (media) return media.mediaType === "video" ? "Видео" : "Фото";
+  if (media) return media.mediaType === "video" ? "Видео" : (media.mediaType === "file" ? "Файл" : "Фото");
   return "";
 }
 

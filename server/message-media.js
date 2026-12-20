@@ -4,9 +4,11 @@ const streamFs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { imageSize } = require("./image-size");
+const { FILE_MAX, cleanName, mimeOf, dispositionOf } = require("./file-types");
 
 const IMAGE_MAX = 20 * 1024 * 1024;
 const VIDEO_MAX = 90 * 1024 * 1024;
+const FILES_DIR = "files";
 class MessageMediaError extends Error {
   constructor(message, status = 400, code = "media_error") {
     super(message); this.status = status; this.code = code;
@@ -61,6 +63,37 @@ function createMessageMediaHandler({db,mediaDir,allowedOrigins=[],resolveSession
     if(actual.length!==expected.length || !crypto.timingSafeEqual(actual,expected)) return null;
     return {userId,expiresAt:expires};
   }
+  // Любой файл или документ: пишем потоком на диск (не держим в памяти), считаем sha256, имя храним отдельно, на диске — случайный ключ с расширением .bin
+  async function uploadFile(req,res,url,user,cors) {
+    const name=cleanName(url.searchParams.get("name")||"");
+    const declared=Number(req.headers["content-length"]||0);
+    if(declared>FILE_MAX){json(res,413,{ok:false,code:"invalid_size",error:"Файл должен быть не больше 100 МБ."},cors);req.resume();return;}
+    const dir=path.resolve(mediaDir,FILES_DIR), key=crypto.randomBytes(32).toString("hex")+".bin", file=path.join(dir,key);
+    await fs.mkdir(dir,{recursive:true,mode:0o700});
+    const hash=crypto.createHash("sha256");
+    let total=0, tooBig=false;
+    const out=streamFs.createWriteStream(file,{flags:"wx",mode:0o600});
+    try {
+      await new Promise((resolve,reject)=>{
+        out.on("error",reject);out.on("finish",resolve);req.on("error",reject);req.on("aborted",()=>reject(new Error("aborted")));
+        req.on("data",chunk=>{
+          total+=chunk.length;
+          if(total>FILE_MAX){tooBig=true;req.unpipe(out);out.destroy();resolve();return;}
+          hash.update(chunk);
+        });
+        req.pipe(out);
+      });
+    } catch(e) { out.destroy(); await fs.unlink(file).catch(()=>{}); throw e; }
+    if(tooBig){req.resume();await fs.unlink(file).catch(()=>{});json(res,413,{ok:false,code:"invalid_size",error:"Файл должен быть не больше 100 МБ."},cors);return;}
+    if(!total){await fs.unlink(file).catch(()=>{});json(res,400,{ok:false,code:"media_error",error:"Файл пустой."},cors);return;}
+    const mime=mimeOf(name), now=Date.now();
+    try {
+      const result=sql(`INSERT INTO media_files
+        (owner_id,storage_key,original_name,media_type,mime_type,size_bytes,sha256,width,height,status,created_at,updated_at)
+        VALUES (?,?,?,'file',?,?,?,NULL,NULL,'ready',?,?)`).run(user.id,FILES_DIR+"/"+key,name,mime,total,hash.digest("hex"),now,now);
+      json(res,201,{ok:true,mediaId:Number(result.lastInsertRowid),mediaType:"file",mimeType:mime,sizeBytes:total,name},cors);
+    } catch(e){await fs.unlink(file).catch(()=>{});throw e;}
+  }
   return async function handle(req,res,url) {
     const upload=url.pathname==="/media/upload";
     const match=/^\/media\/file\/(\d+)$/.exec(url.pathname);
@@ -88,7 +121,8 @@ function createMessageMediaHandler({db,mediaDir,allowedOrigins=[],resolveSession
       }
       if(upload && req.method==="POST") {
         const kind=url.searchParams.get("type");
-        if(kind!=="image" && kind!=="video"){json(res,400,{ok:false,error:"Укажи тип image или video."},cors);return true;}
+        if(kind==="file") { await uploadFile(req,res,url,user,cors); return true; }
+        if(kind!=="image" && kind!=="video"){json(res,400,{ok:false,error:"Укажи тип image, video или file."},cors);return true;}
         const limit=kind==="image"?IMAGE_MAX:VIDEO_MAX, declared=Number(req.headers["content-length"]||0);
         if(declared>limit){json(res,413,{ok:false,code:"invalid_size",error:"Файл превышает допустимый размер."},cors);req.resume();return true;}
         const chunks=[];let total=0;
@@ -107,7 +141,7 @@ function createMessageMediaHandler({db,mediaDir,allowedOrigins=[],resolveSession
       }
       if(match && (req.method==="GET"||req.method==="HEAD")) {
         const id=Number(match[1]);
-        const row=sql(`SELECT f.storage_key,f.mime_type,f.size_bytes,f.sha256
+        const row=sql(`SELECT f.storage_key,f.mime_type,f.size_bytes,f.sha256,f.media_type,f.original_name
           FROM media_files f JOIN message_attachments a ON a.media_id=f.id
           JOIN messages m ON m.id=a.message_id JOIN members mb ON mb.chat_id=m.chat_id
           WHERE f.id=? AND f.status='ready' AND mb.user_id=?`).get(id,userId);
@@ -117,7 +151,8 @@ function createMessageMediaHandler({db,mediaDir,allowedOrigins=[],resolveSession
         const stat=await fs.stat(file);
         // id вложения не переиспользуется (AUTOINCREMENT), а содержимое не меняется: браузер может хранить файл долго
         const etag='"'+row.sha256+'"';
-        const headers={"Content-Type":row.mime_type,"Accept-Ranges":"bytes","Cache-Control":"private, max-age=31536000, immutable","ETag":etag,"X-Content-Type-Options":"nosniff","Content-Security-Policy":"default-src 'none'; sandbox",...cors};
+        const headers={"Content-Type":row.mime_type,"Accept-Ranges":"bytes","Cache-Control":"private, max-age=31536000, immutable","ETag":etag,"X-Content-Type-Options":"nosniff","Content-Security-Policy":"default-src 'none'; sandbox",...cors}
+        if(row.media_type==="file") headers["Content-Disposition"]=dispositionOf(row.original_name||"file");   // файлы только скачиваются, браузер их не открывает
         if(!req.headers.range && (req.headers["if-none-match"]||"").split(",").some(tag=>tag.trim()===etag||tag.trim()==="W/"+etag)){res.writeHead(304,{...headers});res.end();return true;}
         let start=0,end=stat.size-1,status=200;
         const range=req.headers.range;
@@ -182,4 +217,4 @@ async function backfillImageSizes({db,mediaDir,batch=100}) {
     await new Promise(resolve=>setImmediate(resolve));
   }
 }
-module.exports={IMAGE_MAX,VIDEO_MAX,MessageMediaError,detect,createMessageMediaHandler,backfillImageSizes};
+module.exports={IMAGE_MAX,VIDEO_MAX,FILE_MAX,MessageMediaError,detect,createMessageMediaHandler,backfillImageSizes};

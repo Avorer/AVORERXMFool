@@ -107,6 +107,57 @@ function ensureSystemChats(db) {
   }
 }
 
+function migrateMediaFilesForFiles(db) {
+  const row = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'media_files'").get();
+  if (!row || row.sql.includes("'file'")) return;
+  const seq = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'media_files'").get();
+  const columns = "id, owner_id, storage_key, original_name, media_type, mime_type, size_bytes, sha256, width, height, duration_ms, status, created_at, updated_at, deleted_at";
+  db.exec("PRAGMA foreign_keys = OFF");
+  try {
+    db.exec("BEGIN");
+    db.exec(`
+      CREATE TABLE media_files_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        storage_key TEXT NOT NULL UNIQUE,
+        original_name TEXT,
+        media_type TEXT NOT NULL CHECK (media_type IN ('image', 'video', 'file')),
+        mime_type TEXT NOT NULL CHECK (
+          (media_type = 'image' AND mime_type LIKE 'image/%') OR
+          (media_type = 'video' AND mime_type LIKE 'video/%') OR
+          (media_type = 'file' AND length(mime_type) > 0)
+        ),
+        size_bytes INTEGER NOT NULL CHECK (size_bytes > 0),
+        sha256 TEXT CHECK (sha256 IS NULL OR (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*')),
+        width INTEGER CHECK (width IS NULL OR width > 0),
+        height INTEGER CHECK (height IS NULL OR height > 0),
+        duration_ms INTEGER CHECK (duration_ms IS NULL OR duration_ms > 0),
+        status TEXT NOT NULL DEFAULT 'pending'
+          CHECK (status IN ('pending', 'ready', 'failed', 'deleted')),
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        deleted_at INTEGER
+      );
+      INSERT INTO media_files_new (${columns}) SELECT ${columns} FROM media_files;
+      DROP TABLE media_files;
+      ALTER TABLE media_files_new RENAME TO media_files;
+      CREATE INDEX IF NOT EXISTS media_files_owner_created ON media_files(owner_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS media_files_type_status ON media_files(media_type, status);
+    `);
+    // id вложений не должны использоваться повторно (AUTOINCREMENT): возвращаем прежний счётчик
+    if (seq) {
+      db.prepare("DELETE FROM sqlite_sequence WHERE name = 'media_files'").run();
+      db.prepare("INSERT INTO sqlite_sequence (name, seq) VALUES ('media_files', ?)").run(seq.seq);
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch (_) {}
+    throw error;
+  } finally {
+    db.exec("PRAGMA foreign_keys = ON");
+  }
+}
+
 function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorerxm.db")) {
   if (file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
@@ -268,10 +319,11 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
       owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       storage_key TEXT NOT NULL UNIQUE,
       original_name TEXT,
-      media_type TEXT NOT NULL CHECK (media_type IN ('image', 'video')),
+      media_type TEXT NOT NULL CHECK (media_type IN ('image', 'video', 'file')),
       mime_type TEXT NOT NULL CHECK (
         (media_type = 'image' AND mime_type LIKE 'image/%') OR
-        (media_type = 'video' AND mime_type LIKE 'video/%')
+        (media_type = 'video' AND mime_type LIKE 'video/%') OR
+        (media_type = 'file' AND length(mime_type) > 0)
       ),
       size_bytes INTEGER NOT NULL CHECK (size_bytes > 0),
       sha256 TEXT CHECK (sha256 IS NULL OR (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*')),
@@ -369,6 +421,8 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
     db.exec("ALTER TABLE messages ADD COLUMN forwarded_from_chat_name TEXT");
   }
 
+  // Файлы и документы: у старых баз в media_files разрешены только image и video; CHECK нельзя изменить, поэтому таблицу пересоздаём
+  migrateMediaFilesForFiles(db);
   if (!db.prepare("PRAGMA table_info(fcm_tokens)").all().some(column => column.name === "silent")) {
     db.exec("ALTER TABLE fcm_tokens ADD COLUMN silent INTEGER NOT NULL DEFAULT 0");
   }

@@ -36,6 +36,8 @@ test("имена файлов очищаются, расширения и MIME �
 test("предпросмотр уведомления для файла", () => {
   assert.equal(previewOf({ attachments: [{ mediaType: "file" }] }), "Файл");
   assert.equal(previewOf({ attachments: [{ mediaType: "video" }] }), "Видео");
+  assert.equal(previewOf({ attachments: [{ mediaType: "file", name: "voice_12.webm" }] }), "Голосовое сообщение");
+  assert.equal(previewOf({ attachments: [{ mediaType: "file", name: "voice_x.webm" }] }), "Файл");
 });
 
 async function setup(t) {

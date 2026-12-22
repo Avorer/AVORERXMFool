@@ -2016,6 +2016,28 @@ test("по действующей ссылке-приглашению авата
   assert.strictEqual((await call(preview.chat.avatarUrl, bob.token)).status, 404, "отозванная ссылка аватар не открывает");
 });
 
+test("ответ на голосовое сообщение и файл: в цитате указан тип voice или file", async t => {
+  const { url, db } = await setup(t);
+  const a = await signIn(url, "alice");
+  const b = await signIn(url, "bob");
+  const { chat } = await a.req("openDm", { login: "bob" });
+  await b.req("openDm", { login: "alice" });
+  const owner = db.prepare("SELECT id FROM users WHERE login = 'alice'").get().id;
+  function media(name, mime) {
+    const now = Date.now();
+    return Number(db.prepare(`INSERT INTO media_files (owner_id, storage_key, original_name, media_type, mime_type, size_bytes, sha256, width, height, status, created_at, updated_at)
+      VALUES (?, ?, ?, 'file', ?, 10, ?, NULL, NULL, 'ready', ?, ?)`).run(owner, "files/" + name + ".bin", name, mime, "a".repeat(63) + String(name.length % 10), now, now).lastInsertRowid);
+  }
+  const voice = await a.req("send", { chatId: chat.id, text: "", attachmentIds: [media("voice_5.webm", "video/webm")] });
+  assert.ok(voice.ok, voice.error);
+  const file = await a.req("send", { chatId: chat.id, text: "", attachmentIds: [media("report.pdf", "application/pdf")] });
+  assert.ok(file.ok, file.error);
+  const r1 = await b.req("send", { chatId: chat.id, text: "ответ", replyTo: voice.message.id });
+  assert.strictEqual(r1.message.replyTo.mediaType, "voice");
+  const r2 = await b.req("send", { chatId: chat.id, text: "ответ", replyTo: file.message.id });
+  assert.strictEqual(r2.message.replyTo.mediaType, "file");
+});
+
 test("ответ на сообщение: цитата в истории и событиях, проверки, удалённый оригинал", async t => {
   const { url } = await setup(t);
   const a = await signIn(url, "alice");

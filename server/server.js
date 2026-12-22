@@ -596,7 +596,9 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
   function replyPreview(chatId, id) {
     const row = sql(MESSAGE + " WHERE m.id = ? AND m.chat_id = ?").get(id, chatId);
     if (!row) return { id, deleted: true };
-    const media = sql("SELECT f.media_type AS mediaType FROM message_attachments a JOIN media_files f ON f.id = a.media_id WHERE a.message_id = ? ORDER BY a.position LIMIT 1").get(id);
+    const media = sql("SELECT f.media_type AS mediaType, f.original_name AS name FROM message_attachments a JOIN media_files f ON f.id = a.media_id WHERE a.message_id = ? ORDER BY a.position LIMIT 1").get(id);
+    // голосовое сообщение — файл voice_<секунды>.<расширение>; в ответе на него клиент пишет «Голосовое сообщение»
+    if (media && media.mediaType === "file" && /^voice_\d+\.[a-z0-9]+$/i.test(String(media.name || ""))) media.mediaType = "voice";
     const chars = Array.from(row.text || "");
     return {
       id, from: row.from || "", text: chars.slice(0, 140).join("") + (chars.length > 140 ? "…" : ""),

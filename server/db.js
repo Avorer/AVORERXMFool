@@ -251,6 +251,14 @@ function openDb(file = process.env.XM_DB || path.join(__dirname, "data", "avorer
       PRIMARY KEY (message_id, user_id)
     );
 
+    -- кто прослушал голосовое сообщение (кроме отправителя): по этой таблице у автора исчезает синяя точка
+    CREATE TABLE IF NOT EXISTS voice_plays (
+      message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      at INTEGER NOT NULL,
+      PRIMARY KEY (message_id, user_id)
+    );
+
     CREATE TABLE IF NOT EXISTS group_invites (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,

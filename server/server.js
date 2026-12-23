@@ -660,8 +660,15 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       } : {}),
       attachments: sql("SELECT f.id AS id, f.media_type AS mediaType, f.mime_type AS mimeType, f.size_bytes AS sizeBytes, f.original_name AS name, f.width AS width, f.height AS height, f.duration_ms AS durationMs FROM message_attachments a JOIN media_files f ON f.id=a.media_id WHERE a.message_id=? ORDER BY a.position").all(message.id).map(file => ({ ...file, url: "/media/file/" + file.id })),
       ...(sticker ? { sticker } : {}),
+      ...(() => { const plays = voicePlaysOf(message.id); return plays.length ? { voiceListenedBy: plays } : {}; })(),
       readBy: { count: readers.length, total, readers, readTimes }
     };
+  }
+
+  // логины тех, кто уже прослушал голосовое сообщение (отправитель не считается)
+  const VOICE_NAME = /^voice_\d+\.[a-z0-9]+$/i;
+  function voicePlaysOf(messageId) {
+    return sql("SELECT u.login AS login FROM voice_plays p JOIN users u ON u.id = p.user_id WHERE p.message_id = ? ORDER BY p.at").all(messageId).map(row => row.login);
   }
 
   aiBridgeHandler = createAiBridgeHandler({
@@ -853,6 +860,22 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       const reactions = reactionsOf(messageId);
       sendToUsers(memberIds(chat.id), { type: "reactions", chatId: chat.id, messageId, reactions });
       return { reactions };
+    },
+
+    // человек прослушал голосовое сообщение: автору (и другим устройствам этого человека) уходит событие voicePlayed
+    voicePlayed(ws, me, data) {
+      const chat = myChat(me, data.chatId);
+      const messageId = data.messageId;
+      if (!Number.isSafeInteger(messageId) || messageId < 1) throw new Fail("Некорректный ID сообщения.");
+      const message = sql("SELECT id, sender_id AS senderId FROM messages WHERE id = ? AND chat_id = ?").get(messageId, chat.id);
+      if (!message) throw new Fail("Сообщение не найдено.", "message_not_found");
+      const isVoice = sql("SELECT f.original_name AS name FROM message_attachments a JOIN media_files f ON f.id = a.media_id WHERE a.message_id = ?").all(messageId)
+        .some(row => VOICE_NAME.test(row.name || ""));
+      if (!isVoice) throw new Fail("Это не голосовое сообщение.", "not_voice");
+      if (message.senderId === me.id) return { counted: false };   // свои сообщения автор может слушать сколько угодно, точка остаётся
+      const added = sql("INSERT OR IGNORE INTO voice_plays (message_id, user_id, at) VALUES (?, ?, ?)").run(messageId, me.id, Date.now());
+      if (added.changes) sendToUsers(memberIds(chat.id), { type: "voicePlayed", chatId: chat.id, messageId, login: me.login });
+      return { counted: !!added.changes };
     },
 
     // «печатает…»: не сохраняется, просто рассылается остальным участникам; чаще раза в 1,5 с от одного соединения не принимается

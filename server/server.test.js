@@ -2038,6 +2038,43 @@ test("ответ на голосовое сообщение и файл: в ци
   assert.strictEqual(r2.message.replyTo.mediaType, "file");
 });
 
+test("голосовое сообщение: отметка прослушивания у автора пропадает только после чужого прослушивания", async t => {
+  const { url, db } = await setup(t);
+  const a = await signIn(url, "alice");
+  const b = await signIn(url, "bob");
+  const c = await signIn(url, "carol");
+  const { chat } = await a.req("openDm", { login: "bob" });
+  await b.req("openDm", { login: "alice" });
+  const owner = db.prepare("SELECT id FROM users WHERE login = 'alice'").get().id;
+  function media(name) {
+    const now = Date.now();
+    return Number(db.prepare(`INSERT INTO media_files (owner_id, storage_key, original_name, media_type, mime_type, size_bytes, sha256, width, height, status, created_at, updated_at)
+      VALUES (?, ?, ?, 'file', 'video/webm', 10, ?, NULL, NULL, 'ready', ?, ?)`).run(owner, "files/" + name + ".bin", name, "b".repeat(63) + String(name.length % 10), now, now).lastInsertRowid);
+  }
+  const voice = await a.req("send", { chatId: chat.id, text: "", attachmentIds: [media("voice_3.webm")] });
+  const plain = await a.req("send", { chatId: chat.id, text: "", attachmentIds: [media("report.pdf")] });
+  assert.ok(voice.ok && plain.ok);
+  // автор слушает своё — не считается
+  const own = await a.req("voicePlayed", { chatId: chat.id, messageId: voice.message.id });
+  assert.ok(own.ok); assert.strictEqual(own.counted, false);
+  assert.strictEqual((await a.req("history", { chatId: chat.id })).messages.find(m => m.id === voice.message.id).voiceListenedBy, undefined);
+  // не голосовое и чужой чат
+  assert.strictEqual((await b.req("voicePlayed", { chatId: chat.id, messageId: plain.message.id })).ok, false);
+  assert.strictEqual((await c.req("voicePlayed", { chatId: chat.id, messageId: voice.message.id })).ok, false);
+  assert.strictEqual((await b.req("voicePlayed", { chatId: chat.id, messageId: "1" })).ok, false);
+  // собеседник слушает: событие автору и самому слушателю, повтор не дублируется
+  const first = await b.req("voicePlayed", { chatId: chat.id, messageId: voice.message.id });
+  assert.ok(first.ok); assert.strictEqual(first.counted, true);
+  await pause();
+  const ev = a.events.find(e => e.type === "voicePlayed");
+  assert.ok(ev && ev.messageId === voice.message.id && ev.login === "bob");
+  assert.ok(b.events.find(e => e.type === "voicePlayed"), "другие устройства слушателя тоже узнают");
+  assert.strictEqual((await b.req("voicePlayed", { chatId: chat.id, messageId: voice.message.id })).counted, false);
+  assert.strictEqual(a.events.filter(e => e.type === "voicePlayed").length, 1);
+  const hist = await a.req("history", { chatId: chat.id });
+  assert.deepStrictEqual(hist.messages.find(m => m.id === voice.message.id).voiceListenedBy, ["bob"]);
+});
+
 test("ответ на сообщение: цитата в истории и событиях, проверки, удалённый оригинал", async t => {
   const { url } = await setup(t);
   const a = await signIn(url, "alice");

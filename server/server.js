@@ -884,11 +884,13 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
       if (!chat) throw new Fail("Чат не найден.");
       if (chat.systemKind === "info" || chat.systemKind === "favorites") return { sent: false };
       requireCanSend(chat, me);
+      // kind: "voice" — человек записывает голосовое сообщение, "stop" — перестал (отмена или отправка); без kind — обычная печать
+      const kind = data.kind === "voice" || data.kind === "stop" ? data.kind : "";
       const now = Date.now();
-      if (ws.typingAt && now - ws.typingAt < 1500) return { sent: false };
-      ws.typingAt = now;
+      if (kind !== "stop" && ws.typingAt && now - ws.typingAt < 1500) return { sent: false };
+      if (kind !== "stop") ws.typingAt = now;
       const others = memberIds(chat.id).filter(id => id !== me.id);
-      if (others.length) sendToUsers(others, { type: "typing", chatId: chat.id, login: me.login }, ws);
+      if (others.length) sendToUsers(others, { type: "typing", chatId: chat.id, login: me.login, ...(kind ? { kind } : {}) }, ws);
       return { sent: true };
     },
 
@@ -1003,7 +1005,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
             WHERE chat_id = c.id AND user_id = ?), 0)) AS unread,
         COALESCE((SELECT MAX(id) FROM messages WHERE chat_id = c.id), 0) AS lastMessageId,
         COALESCE((SELECT MAX(created_at) FROM messages WHERE chat_id = c.id), 0) AS lastMessageAt,
-        COALESCE((SELECT CASE WHEN m.text='' AND s.message_id IS NOT NULL THEN 'Стикер' ELSE m.text END
+        COALESCE((SELECT CASE WHEN m.text='' AND s.message_id IS NOT NULL THEN 'Стикер' WHEN m.text='' AND EXISTS (SELECT 1 FROM message_attachments a JOIN media_files f ON f.id = a.media_id WHERE a.message_id = m.id AND f.original_name GLOB 'voice_[0-9]*') THEN 'Голосовое сообщение' ELSE m.text END
           FROM messages m LEFT JOIN message_stickers s ON s.message_id=m.id WHERE m.chat_id=c.id ORDER BY m.id DESC LIMIT 1), '') AS lastMessage
         FROM chats c
         JOIN members m ON m.chat_id = c.id
@@ -1044,7 +1046,7 @@ function createServer({ db = openDb(), allowedOrigins = [], sendEmail = sendEmai
             WHERE chat_id = c.id AND user_id = ?), 0)) AS unread,
         COALESCE((SELECT MAX(id) FROM messages WHERE chat_id = c.id), 0) AS lastMessageId,
         COALESCE((SELECT MAX(created_at) FROM messages WHERE chat_id = c.id), 0) AS lastMessageAt,
-        COALESCE((SELECT CASE WHEN m.text='' AND s.message_id IS NOT NULL THEN 'Стикер' ELSE m.text END
+        COALESCE((SELECT CASE WHEN m.text='' AND s.message_id IS NOT NULL THEN 'Стикер' WHEN m.text='' AND EXISTS (SELECT 1 FROM message_attachments a JOIN media_files f ON f.id = a.media_id WHERE a.message_id = m.id AND f.original_name GLOB 'voice_[0-9]*') THEN 'Голосовое сообщение' ELSE m.text END
           FROM messages m LEFT JOIN message_stickers s ON s.message_id=m.id WHERE m.chat_id=c.id ORDER BY m.id DESC LIMIT 1), '') AS lastMessage
         FROM chats c JOIN members m ON m.chat_id = c.id
         WHERE m.user_id = ? AND c.type = 'group'

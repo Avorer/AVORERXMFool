@@ -2291,3 +2291,46 @@ test("настройки уведомлений: по умолчанию, кат
   assert.strictEqual(ignored.settings.dm, false);
   assert.strictEqual(ignored.settings.groups, true);
 });
+
+test("typing: kind voice и stop рассылаются, stop не ограничен по частоте; kind мусорный отбрасывается", async t => {
+  const { url } = await setup(t);
+  const a = await signIn(url, "alice");
+  const b = await signIn(url, "bob");
+  const { chat } = await a.req("openDm", { login: "bob" });
+  await b.req("openDm", { login: "alice" });
+  assert.ok((await a.req("typing", { chatId: chat.id, kind: "voice" })).ok);
+  assert.strictEqual((await a.req("typing", { chatId: chat.id, kind: "stop" })).sent, true, "stop проходит сразу, без паузы");
+  assert.ok((await a.req("typing", { chatId: chat.id, kind: "stop" })).sent);
+  await pause();
+  const got = b.events.filter(e => e.type === "typing" && e.chatId === chat.id);
+  assert.deepStrictEqual(got.map(e => e.kind), ["voice", "stop", "stop"]);
+  const real = Date.now;
+  Date.now = () => real() + 5000;
+  t.after(() => { Date.now = real; });
+  assert.ok((await a.req("typing", { chatId: chat.id, kind: "<script>" })).ok);
+  await pause();
+  const last = b.events.filter(e => e.type === "typing").pop();
+  assert.ok(!("kind" in last), "неизвестный kind превращается в обычную печать");
+});
+
+test("список чатов: голосовое сообщение подписано как «Голосовое сообщение», а не «Вложение»", async t => {
+  const { url, db } = await setup(t);
+  const a = await signIn(url, "alice");
+  await signIn(url, "bob");
+  const { chat } = await a.req("openDm", { login: "bob" });
+  const owner = db.prepare("SELECT id FROM users WHERE login = 'alice'").get().id;
+  function media(name) {
+    const now = Date.now();
+    return Number(db.prepare(`INSERT INTO media_files (owner_id, storage_key, original_name, media_type, mime_type, size_bytes, sha256, width, height, status, created_at, updated_at)
+      VALUES (?, ?, ?, 'file', 'audio/webm', 10, ?, NULL, NULL, 'ready', ?, ?)`).run(owner, "files/" + name + ".bin", name, "b".repeat(63) + String(name.length % 10), now, now).lastInsertRowid);
+  }
+  const voice = await a.req("send", { chatId: chat.id, text: "", attachmentIds: [media("voice_4.webm")] });
+  assert.ok(voice.ok, voice.error);
+  assert.strictEqual((await a.req("dialogs")).dialogs.find(d => d.type === "dm").lastMessage, "Голосовое сообщение");
+  const file = await a.req("send", { chatId: chat.id, text: "", attachmentIds: [media("report.pdf")] });
+  assert.ok(file.ok, file.error);
+  assert.strictEqual((await a.req("dialogs")).dialogs.find(d => d.type === "dm").lastMessage, "", "обычный файл остаётся без подписи: клиент покажет «Вложение»");
+  const text = await a.req("send", { chatId: chat.id, text: "привет" });
+  assert.ok(text.ok);
+  assert.strictEqual((await a.req("dialogs")).dialogs.find(d => d.type === "dm").lastMessage, "привет");
+});
